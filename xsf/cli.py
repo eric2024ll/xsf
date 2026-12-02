@@ -668,12 +668,12 @@ def cmd_toc_embed(args):
 
 
 def cmd_gen(args):
-    """LLM 生成: 卡片候选 (cards) / 知识地图 (wiki) / 实体库 (entities)."""
+    """LLM 生成: 卡片候选 (cards) / 实体库 (entities)."""
     from . import generate as G
     from .llm import LLMNotConfigured
     act = getattr(args, 'gen_action', None)
     if not act:
-        print('用法: xsf gen {cards|wiki|entities} -c 书架 …', file=sys.stderr)
+        print('用法: xsf gen {cards|entities} -c 书架 …', file=sys.stderr)
         sys.exit(2)
     _require_collection(args.collection)
     from .config import get_llm_provider_cfg
@@ -689,9 +689,6 @@ def cmd_gen(args):
                 prompt=args.prompt, toc_source=args.toc_source,
                 bib_source=args.bib_source, provider_id=args.provider,
                 progress=_progress)
-        elif act == 'wiki':
-            r = G.gen_wiki_core(args.collection, provider_id=args.provider,
-                                progress=_progress)
         else:  # entities
             ids = [args.doc_id] if args.doc_id else None
             r = G.gen_entitygraph_core(args.collection, doc_ids=ids,
@@ -838,9 +835,6 @@ def main():
     g_cards.add_argument('--bib-source', dest='bib_source',
                          help='书目数据 BibTeX/RIS (meta 解析优先)')
     g_cards.add_argument('--provider', help='LLM provider id (默认用 default_llm)')
-    g_wiki = gensub.add_parser('wiki', help='编译知识地图 (书架级)')
-    g_wiki.add_argument('-c', '--collection', required=True, help='书架名')
-    g_wiki.add_argument('--provider', help='LLM provider id')
     g_ent = gensub.add_parser('entities', help='编译实体库 (仅依据人工来源: 依据卡/bib关键词/文献自带索引, 无 LLM 正文抽取)')
     g_ent.add_argument('-c', '--collection', required=True, help='书架名')
     g_ent.add_argument('--doc', type=int, dest='doc_id',

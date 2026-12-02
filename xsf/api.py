@@ -55,7 +55,7 @@ from .reocr import (
 )
 from .folder_scan import get_scan_status, start_scan_threads, shutdown_scan
 
-# ── 通用后台任务 (AI 生成类: autofill/卡片候选/wiki; 2026-10-18 用户裁定
+# ── 通用后台任务 (AI 生成类: autofill/卡片候选; 2026-10-18 用户裁定
 #    「ai生成或填充内容在后台，不要影响前台页面操作」) ──────────────
 _bg_jobs: dict = {}
 _bg_jobs_lock = threading.Lock()
@@ -832,7 +832,6 @@ async def api_search(collection: str, q: str, limit: int = 20,
         return {"query": q, "collection": collection,
                 "count": len(out), "results": out,
                 "cards": _card_hits(collection, q),
-                "wiki": _wiki_hits(collection, q),
                 "total": total, "offset": offset, "limit": limit,
                 "has_more": offset + len(out) < total,
                 "relaxation": _meta.get('relaxation', [])}
@@ -881,7 +880,6 @@ async def api_search_grouped(collection: str, q: str,
         from .search import expansions_for
         expanded = expansions_for(q, collection)
         cards = _card_hits(collection, q)
-        wiki = _wiki_hits(collection, q)
         entities = _entity_hits(collection, q)
         ann_hits = []
         if feature_enabled('read', collection):
@@ -895,12 +893,11 @@ async def api_search_grouped(collection: str, q: str,
                 ann_hits = []
         event_id = _record_search_event(
             collection, q, total_docs, len(entities or []),
-            len(wiki or []), len(cards or []), bool(expanded))
+            0, len(cards or []), bool(expanded))
         return {"query": q, "collection": collection,
                 "groups": groups,
                 "expanded": expanded,
                 "cards": cards,
-                "wiki": wiki,
                 "entities": entities,
                 "annotations": ann_hits,
                 "event_id": event_id,
@@ -4671,163 +4668,6 @@ async def api_candidates_generate(collection: str, doc_id: int,
 # 模型: LLM 一键生成, 无人审核, 可再生, 不入修订史; stale=资料修订数超基线
 # ════════════════════════════════════════════════════════════
 
-WIKI_SYSTEM_PROMPT = """你是研究知识库的编辑。基于给定的文献库资料（文献列表、已审定卡片、正文采样），
-为这个文献库编写一组「知识地图」概念页——帮助研究者快速把握库内核心主题与脉络。
-
-要求：
-- 输出 3-8 个概念页, 覆盖库内最重要的主题/实体/脉络
-- 每页 content 用简体中文 markdown（可用 ## 小节、列表、**加粗**）
-- 相关概念用 [[概念页标题]] 互链（必须对应你输出的某个 title）
-- 引证具体文献时在 refs 里给 doc_id 与 page_num（正文可提「见某文献」但不要编造页码）
-- 不得虚构资料中没有的事实; 资料不足时如实写「资料尚未覆盖」
-- 只输出 JSON, 格式:
-{"pages": [{"title": "...", "slug": "ascii-kebab", "content": "markdown", "refs": [{"doc_id": 1, "page_num": 2}]}]}"""
-
-
-def _wiki_llm_payload(conn):
-    """组装生成输入: 文献列表 + reviewed 卡 + 每文献前 3 块采样."""
-    docs = conn.execute(
-        "SELECT id, title, cite_key, filename, page_count, bib_data FROM documents "
-        "ORDER BY id").fetchall()
-    doc_lines = []
-    abstracts = []
-    for d in docs:
-        doc_lines.append(f"- doc_id={d['id']} 《{d['title'] or d['filename']}》"
-                         f" (cite: {d['cite_key'] or '-'}, {d['page_count']}页)")
-        bib = parse_bib_data(d["bib_data"]) or {}
-        if bib.get("abstract"):
-            abstracts.append(
-                f"[摘要·{d['title'] or d['filename']}] {bib['abstract'][:200]}")
-    cards_txt = []
-    for r in conn.execute(
-            "SELECT dc.kind, dc.content, dc.status, d.title FROM doc_cards dc "
-            "JOIN documents d ON d.id = dc.doc_id "
-            "WHERE dc.status = 'reviewed' ORDER BY dc.doc_id, dc.kind").fetchall():
-        try:
-            c = json.loads(r["content"]) if r["content"] else {}
-        except Exception:
-            c = {}
-        if r["kind"] == "toc" and (c.get("tree") or c.get("nodes")):
-            labels = []
-
-            def _walk(nodes):
-                for n in nodes:
-                    labels.append(
-                        f"{n.get('label')}({n.get('category') or '?'})")
-                    _walk(n.get("children") or [])
-
-            _walk(c.get("tree") or c.get("nodes") or [])
-            nodes = "; ".join(labels[:15])
-            cards_txt.append(f"[目录卡·{r['title']}] {nodes}")
-        elif r["kind"] == "entity" and c.get("items"):
-            items = "; ".join(f"{i.get('label')}({i.get('category') or '?'})"
-                              for i in c["items"][:15])
-            cards_txt.append(f"[实体卡·{r['title']}] {items}")
-    cards_txt.extend(abstracts)   # 摘要已降为元数据字段 (doc.bib_data.abstract)
-    samples = []
-    for d in docs[:10]:
-        rows = conn.execute(
-            "SELECT page_num, block_num, text FROM blocks_fts "
-            "WHERE doc_id = ? ORDER BY page_num, block_num LIMIT 3",
-            (d["id"],)).fetchall()
-        if rows:
-            frag = " / ".join((r["text"] or "")[:80] for r in rows)
-            samples.append(f"《{d['title'] or d['filename']}》(doc_id={d['id']}): {frag}")
-    return {"documents": doc_lines, "reviewed_cards": cards_txt[:20],
-            "text_samples": samples[:10]}
-
-
-@app.post("/collections/{collection}/wiki/generate")
-async def wiki_generate(collection: str):
-    """一键生成知识地图: LLM 编译 → 清旧插新 → ready + 基线戳."""
-    from .config import get_llm_provider_cfg
-    from .generate import gen_wiki_core
-    if collection not in list_collections():
-        return JSONResponse(status_code=404, content={"error": "书架不存在"})
-    try:  # 配置缺失同步快速失败 (503), 不入后台
-        get_llm_provider_cfg(None)
-    except RuntimeError as e:
-        return JSONResponse(status_code=503, content={"error": str(e)})
-    conn = get_conn(collection)
-    try:
-        cur = conn.execute(
-            "SELECT status FROM wiki_status WHERE collection = ?",
-            (collection,)).fetchone()
-        if cur and cur["status"] == 'generating':
-            return JSONResponse(status_code=409,
-                                content={"error": "正在生成中，请稍候"})
-        conn.execute(
-            "INSERT INTO wiki_status(collection, status, base_edits, generated_at) "
-            "VALUES(?, 'generating', 0, NULL) "
-            "ON CONFLICT(collection) DO UPDATE SET status = 'generating'",
-            (collection,))
-        conn.commit()
-    finally:
-        conn.close()
-
-    def _bg():
-        return gen_wiki_core(collection)
-
-    jid = _bg_job_start("wiki-gen", _bg)
-    return {"ok": True, "job": jid}
-
-
-@app.get("/collections/{collection}/wiki/status")
-async def wiki_status(collection: str):
-    """状态: ready/generating/none + 页数 + stale 判定(修订数超基线)."""
-    conn = get_conn(collection)
-    try:
-        st = conn.execute("SELECT * FROM wiki_status WHERE collection = ?",
-                          (collection,)).fetchone()
-        n_pages = conn.execute(
-            "SELECT COUNT(*) c FROM wiki_pages WHERE collection = ?",
-            (collection,)).fetchone()["c"]
-        stale = False
-        rev_now = 0
-        try:
-            rev_now = conn.execute(
-                "SELECT COUNT(*) c FROM revision_log").fetchone()["c"]
-        except sqlite3.OperationalError:
-            pass
-        if st and st["status"] == 'ready':
-            stale = rev_now > (st["base_edits"] or 0)
-        return {"status": (st["status"] if st else ("ready" if n_pages else "none")),
-                "pages": n_pages, "stale": stale,
-                "generated_at": st["generated_at"] if st else None,
-                "base_edits": st["base_edits"] if st else 0, "rev_now": rev_now}
-    finally:
-        conn.close()
-
-
-@app.get("/collections/{collection}/wiki/view")
-async def wiki_view(request: Request, collection: str):
-    """知识地图阅读页: 左概念列表 + 右正文 (ai-generated 标 + 双链 + refs 跳工位)."""
-    conn = get_conn(collection)
-    try:
-        pages = conn.execute(
-            "SELECT slug, title, content, refs, position FROM wiki_pages "
-            "WHERE collection = ? ORDER BY position, id",
-            (collection,)).fetchall()
-        st = conn.execute("SELECT * FROM wiki_status WHERE collection = ?",
-                          (collection,)).fetchone()
-        pages_data = []
-        for p in pages:
-            try:
-                refs = json.loads(p["refs"]) if p["refs"] else []
-            except Exception:
-                refs = []
-            pages_data.append({"slug": p["slug"], "title": p["title"],
-                               "content": p["content"], "refs": refs})
-        status = (st["status"] if st else ("ready" if pages_data else "none"))
-        return templates.TemplateResponse(
-            request, "wiki.html",
-            _nav_ctx("docs", collection, wiki_pages=pages_data,
-                     wiki_status=status,
-                     wiki_generated_at=(st["generated_at"] if st else None)))
-    finally:
-        conn.close()
-
-
 # ── 实体图层 (P8, 2026-10-18): 书架级编译产物 · ontology RAG 底座 ──
 
 def _reanchor_mentions(conn, doc_id: int, page_num: int) -> int:
@@ -5368,138 +5208,6 @@ async def api_entity_constraint(collection: str, entity_id: int,
     finally:
         conn.close()
 
-
-def _wiki_hits(collection: str, q: str, limit: int = 10):
-    """Wiki 命中组: LIKE 检索概念页 (标题+正文), 供两 search 端点.
-
-    B2b (2026-11-07): 改走 like_variant_groups 同款变体组——繁体查询不再
-    漏简体概念页, snippet 用首个命中变体定位 (原 find(q) 精确匹配, 变体
-    命中即退化前 80 字)。概念页量级小, 不建 FTS 表 (设计档 B2b)。
-    """
-    rows = []
-    try:
-        conn = get_conn(collection)
-        try:
-            from .search import like_variant_groups, get_highlight_terms
-            where, params = like_variant_groups(q, ['title', 'content'])
-            if not where:
-                return []
-            for r in conn.execute(
-                    f"SELECT slug, title, content FROM wiki_pages "
-                    f"WHERE collection = ? AND ({where}) LIMIT ?",
-                    [collection] + params + [limit]).fetchall():
-                content = r["content"] or ""
-                low = content.lower()
-                pos = -1
-                for v in get_highlight_terms(q):
-                    pos = low.find(v.lower())
-                    if pos >= 0:
-                        break
-                snippet = content[max(0, pos - 20):max(0, pos - 20) + 80] \
-                    if pos >= 0 else content[:80]
-                rows.append({"slug": r["slug"], "title": r["title"],
-                             "snippet": snippet})
-        finally:
-            conn.close()
-    except Exception:
-        rows = []
-    return rows
-
-
-@app.get("/collections/{collection}/doc/{doc_id}/content")
-async def api_doc_content(collection: str, doc_id: int,
-                          page: int = None, limit: int = 0,
-                          q: str = None):
-    """返回单个文献的内容，按页/块/行组织。
-
-    page: 指定页码则只返回该页；省略则返回所有页。
-    limit: 限制返回的最大行数（0 = 不限），用于大文献截断。
-    """
-    try:
-        conn = get_conn(collection)
-        try:
-            doc = conn.execute(
-                """SELECT id, title, author, filename, doc_type, page_count,
-                          source_tags, bib_type, bib_data, cite_key, lang, tri_rows
-                   FROM documents WHERE id = ?""",
-                (doc_id,),
-            ).fetchone()
-            if doc is None:
-                return JSONResponse(
-                    status_code=404,
-                    content={"error": f"文献 id={doc_id} 不存在"},
-                )
-
-            query = (
-                "SELECT page_num, block_num, line_num, text, bbox, block_label, "
-                "translit, gloss, trans "
-                "FROM lines WHERE doc_id = ?"
-            )
-            params = [doc_id]
-            if page is not None:
-                query += " AND page_num = ?"
-                params.append(page)
-            query += " ORDER BY page_num, block_num, line_num"
-            if limit and limit > 0:
-                query += " LIMIT ?"
-                params.append(limit)
-
-            rows = conn.execute(query, params).fetchall()
-        finally:
-            conn.close()
-
-        # 按 page → block 分组组装
-        pages_map = {}
-        total_lines = 0
-        for r in rows:
-            pn = r["page_num"]
-            bn = r["block_num"]
-            if pn not in pages_map:
-                pages_map[pn] = {}
-            if bn not in pages_map[pn]:
-                try:
-                    bbox = json.loads(r["bbox"]) if r["bbox"] else None
-                except (json.JSONDecodeError, ValueError):
-                    bbox = None
-                pages_map[pn][bn] = {
-                    "block_num": bn,
-                    "block_label": r["block_label"],
-                    "bbox": bbox,
-                    "lines": [],
-                }
-            pages_map[pn][bn]["lines"].append({
-                "line_num": r["line_num"],
-                "text": _highlight_keyword(r["text"], q or ""),
-                "translit": r["translit"],
-                "gloss": r["gloss"],
-                "trans": r["trans"],
-            })
-            total_lines += 1
-
-        pages = []
-        for pn in sorted(pages_map):
-            blocks = [pages_map[pn][bn] for bn in sorted(pages_map[pn])]
-            pages.append({"page_num": pn, "blocks": blocks})
-
-        doc_data = dict(doc)
-        try:
-            doc_data["source_tags"] = json.loads(
-                doc_data.get("source_tags") or '["primary"]'
-            )
-        except (json.JSONDecodeError, TypeError):
-            doc_data["source_tags"] = ["primary"]
-        doc_data["bib_data"] = parse_bib_data(doc_data.get("bib_data")) or {}
-
-        return {
-            "doc": doc_data,
-            "pages": pages,
-            "total_lines": total_lines,
-        }
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-
-# ── 关键词高亮 helper ───────────────────────────────────
 
 def _highlight_keyword(text: str, keyword: str) -> str:
     """把 keyword 高亮为 <mark>（繁简互转）。

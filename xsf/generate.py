@@ -21,7 +21,7 @@ from .ingest import _tokenize
 
 
 def _api():
-    """延迟导入 api (避免循环导入): 复用其页码/文档辅助函数与 wiki prompt."""
+    """延迟导入 api (避免循环导入): 复用其页码/文档辅助函数."""
     from . import api as A
     return A
 
@@ -190,58 +190,6 @@ def gen_cards_core(collection, doc_id, targets="toc,summary,meta",
 
 # ════════════════════════════════════════════════════════════
 # Wiki 知识地图 — 书架级
-# ════════════════════════════════════════════════════════════
-
-def gen_wiki_core(collection, provider_id=None, progress=None):
-    """编译知识地图 (清旧插新 + ready + 基线戳)。"""
-    progress = progress or _noop
-    A = _api()
-    if provider_id is None:
-        provider_id = get_default_llm_provider_id()
-    conn = get_conn(collection)
-    try:
-        progress("组装 Wiki 输入 (文献列表+已审定卡+块采样)…")
-        payload = json.dumps(A._wiki_llm_payload(conn), ensure_ascii=False)
-        progress("请求 LLM 编译知识地图…")
-        content, model = chat(
-            [{"role": "system", "content": A.WIKI_SYSTEM_PROMPT},
-             {"role": "user", "content": payload}], provider_id)
-        i0, i1 = content.find('{'), content.rfind('}') + 1
-        if i0 < 0 or i1 <= i0:
-            raise ValueError("LLM 输出未包含 JSON 对象")
-        pages = json.loads(content[i0:i1]).get("pages", [])
-        if not pages:
-            raise ValueError("LLM 输出 pages 为空")
-        rev_now = conn.execute(
-            "SELECT COUNT(*) c FROM revision_log").fetchone()["c"]
-        conn.execute("DELETE FROM wiki_pages WHERE collection = ?", (collection,))
-        for pos, pg in enumerate(pages):
-            slug = (pg.get("slug") or pg.get("title") or f"page-{pos}")[:60]
-            conn.execute(
-                "INSERT INTO wiki_pages "
-                "(collection, slug, title, content, refs, position) "
-                "VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(collection, slug) DO NOTHING",
-                (collection, slug, pg.get("title") or slug,
-                 pg.get("content") or "",
-                 json.dumps(pg.get("refs") or []), pos))
-        conn.execute(
-            "UPDATE wiki_status SET status = 'ready', base_edits = ?, "
-            "generated_at = datetime('now', 'localtime') WHERE collection = ?",
-            (rev_now, collection))
-        conn.commit()
-        return {"pages": len(pages), "model": model}
-    except Exception:
-        conn.execute("UPDATE wiki_status SET status = 'none' WHERE collection = ?",
-                     (collection,))
-        conn.commit()
-        raise
-    finally:
-        conn.close()
-
-
-# ════════════════════════════════════════════════════════════
-# 实体图谱 — 书架级 / 单文献增量
 # ════════════════════════════════════════════════════════════
 
 def gen_entitygraph_core(collection, doc_ids=None, provider_id=None, progress=None):
