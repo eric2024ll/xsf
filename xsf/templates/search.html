@@ -66,7 +66,8 @@
   flex: 1; min-width: 200px; font-weight: 600; font-size: 0.92rem;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.doc-group-head .dg-count {
+.doc-group-head .dg-sub { font-size: 0.74rem; color: var(--text-muted); margin-left: 4px; }
+.dg-count {
   font-size: 0.78rem; background: var(--accent); color: var(--primary);
   padding: 1px 8px; border-radius: 4px; white-space: nowrap;
 }
@@ -224,6 +225,7 @@ function renderGroups(data){
   var extra=[];
   if(data.title_docs)extra.push('书名 '+data.title_docs);
   if(data.transcript_docs)extra.push('转录 '+data.transcript_docs);
+  if(data.toc_docs)extra.push('目录 '+data.toc_docs);
   if(extra.length)cocNote+='（'+extra.join(' · ')+'）';
   countEl.innerHTML='共命中 '+data.total_blocks+' 块 · '+data.total_docs+' 篇文献'+
     cocNote+' '+truncNote+'<span class="engine-badge fts5">FTS5</span>';
@@ -300,6 +302,8 @@ function renderGroups(data){
   groupData=data.groups.map(function(g){
     return {doc_id:g.doc_id,title:g.title||g.filename,cite_key:g.cite_key,
             hit_count:g.hit_count,channels:g.channels||[],
+            section_hits:g.section_hits||0,section_page:g.section_page,
+            section_path:g.section_path,section_count:g.section_count,
             expandable:(g.expandable!==false),loaded:0};
   });
   window.__effectiveQuery=data.effective_query||'';
@@ -312,6 +316,7 @@ function openEntity(id){
 
 function _chLabel(g){
   var ch=(g.channels||[])[0]||'';
+  if(ch==='toc')return '目录命中';
   if(ch==='title')return '书名命中';
   if(ch==='transcript')return '转录命中';
   if(g.expandable===false)return (g.hit_count||0)+' 处原文';
@@ -328,7 +333,10 @@ function buildGroupEl(i){
       '<span class="dg-toggle">▸</span>'+
       '<span class="dg-title" title="'+attrEsc(g.title)+'">'+escapeHtml(g.title||('文档 #'+g.doc_id))+'</span>'+
       (g.cite_key?'<span class="badge">['+escapeHtml(g.cite_key)+']</span>':'')+
-      '<span class="dg-count">'+_chLabel(g)+'</span>'+
+      '<span class="dg-count">'+_chLabel(g)+
+        (g.section_hits?' <span class="dg-sub" title="'+
+          attrEsc(g.section_path||'')+'">章节内 '+g.section_hits+'</span>':'')+
+      '</span>'+
     '</div>'+
     '<div class="doc-group-body" id="dgb'+i+'" style="display:none"><div id="dgl'+i+'"></div></div>';
   return div;
@@ -344,7 +352,8 @@ function toggleGroup(i,forceOpen){
   if(open&&g.loaded===0){
     if(!g.expandable){
       var _ch=(g.channels||[])[0];
-      var _why=_ch==='title'?'书名/作者命中，无块级定位':
+      var _why=_ch==='toc'?'目录/章节命中（原书第 '+(g.section_page||'?')+' 页），无块级定位':
+               _ch==='title'?'书名/作者命中，无块级定位':
                (_ch==='transcript'?'转录命中，无块级定位':
                 '近似命中（原文包含该词），无块级定位');
       body.innerHTML='<div class="no-results" style="padding:8px 0;">'+_why+'</div>';

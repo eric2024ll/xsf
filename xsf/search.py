@@ -96,6 +96,80 @@ def _parse_aliases(raw) -> list[str]:
     return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
 
 
+def _toc_hits(conn, query: str, limit: int = 50) -> dict:
+    """目录节点命中: {doc_id: [节点...]} (2026-12-02 PageIndex 思路 P1)。
+
+    >=3 字走 doc_toc_fts (trigram, 快); 含 2 字词回退繁简变体 LIKE
+    (节点表数万行, LIKE 全扫仍可接受)。返回按文档聚合, 带页码范围。
+    """
+    q = (query or '').strip()
+    if len(q) < 2:
+        return {}
+    tokens = _query_tokens(q) or [q]
+    long_tokens = [t for t in tokens if len(t) >= 3]
+    short_tokens = [t for t in tokens if len(t) < 3]
+    ids = []
+    try:
+        if long_tokens and not short_tokens:
+            match = ' AND '.join(
+                '(' + ' OR '.join(
+                    f'"{v}"' for v in sorted(_all_variants(t))[:32]) + ')'
+                for t in long_tokens)
+            ids = [r[0] for r in conn.execute(
+                "SELECT node_id FROM doc_toc_fts WHERE doc_toc_fts MATCH ? "
+                "LIMIT ?", (match, limit))]
+    except sqlite3.OperationalError:
+        ids = []
+    if not ids:
+        where, params = like_variant_groups(q, ['n.label', 'n.path'])
+        if not where:
+            return {}
+        try:
+            ids = [r[0] for r in conn.execute(
+                f"SELECT n.id FROM doc_toc_nodes n WHERE {where} LIMIT ?",
+                params + [limit])]
+        except sqlite3.OperationalError:
+            return {}
+    if not ids:
+        return {}
+    ph = ','.join('?' * len(ids))
+    rows = conn.execute(
+        f"""SELECT id, doc_id, label, path, start_page, end_page,
+                   page_kind, status, source, depth
+            FROM doc_toc_nodes WHERE id IN ({ph})
+            ORDER BY depth, start_page""", ids).fetchall()
+    out = {}
+    for r in rows:
+        out.setdefault(r['doc_id'], []).append(dict(r))
+    return out
+
+
+def _section_hits(conn, match_expr, like_terms, toc_hits: dict) -> dict:
+    """命中块落在「命中的目录节点」页码范围内的数量 (2026-12-02 P1)。
+
+    只统计 page_kind='pdf' 的节点 (与 blocks_fts.page_num 同域);
+    一次 JOIN 完成 (节点 <= 200 时), 逐节点单查会慢一个数量级。
+    """
+    ids = [n['id'] for nodes in toc_hits.values() for n in nodes
+           if n.get('page_kind') == 'pdf' and n.get('start_page')]
+    if not ids or (not match_expr and not like_terms) or len(ids) > 200:
+        return {}
+    fts_where, fts_params = _fts_where(match_expr, like_terms)
+    ph = ','.join('?' * len(ids))
+    try:
+        rows = conn.execute(
+            f"""SELECT f.doc_id, COUNT(*) AS c
+                FROM blocks_fts f
+                JOIN doc_toc_nodes n
+                  ON n.doc_id = f.doc_id AND n.id IN ({ph})
+                 AND f.page_num BETWEEN n.start_page AND n.end_page
+                WHERE {fts_where}
+                GROUP BY f.doc_id""", ids + fts_params).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {r['doc_id']: r['c'] for r in rows}
+
+
 def _entity_expansions(conn, query: str, limit: int = 8) -> dict:
     """整条查询命中实体 (规范名/别名) 时 → {查询词: [该实体其它名称]}。
 
@@ -453,7 +527,7 @@ def _search_grouped_core(query: str, collection: str,
             query, _entity_expansions(conn, query))
         empty = {'groups': [], 'total_docs': 0, 'total_blocks': 0,
                  'doc_cooc_docs': 0, 'title_docs': 0, 'transcript_docs': 0,
-                 'truncated': False, 'relaxation': relaxation}
+                 'toc_docs': 0, 'truncated': False, 'relaxation': relaxation}
         if not match_expr and not like_terms:
             return empty
 
@@ -500,7 +574,12 @@ def _search_grouped_core(query: str, collection: str,
                     break
         doc_intersect = doc_intersect or set()
 
-        # ③ 题名 / 转录通道 (2026-12-02 步5): 整句 LIKE, 书目/转录量级小不走 FTS
+        # ③ 目录树通道 (2026-12-02 PageIndex P1): 节点命中 + 范围内块加权
+        toc_hits = _toc_hits(conn, query)
+        section_hits = (_section_hits(conn, match_expr, like_terms, toc_hits)
+                        if toc_hits else {})
+
+        # ④ 题名 / 转录通道 (2026-12-02 步5): 整句 LIKE, 书目/转录量级小不走 FTS
         probe = ''.join(_query_tokens(query)) or query.strip()
         title_docs, transcript_docs = set(), set()
         if len(probe) >= 2:
@@ -524,8 +603,9 @@ def _search_grouped_core(query: str, collection: str,
             except sqlite3.OperationalError:
                 pass
 
-        # ④ 并集 + 通道标注
-        all_ids = set(block_docs) | doc_intersect | title_docs | transcript_docs
+        # ⑤ 并集 + 通道标注
+        all_ids = (set(block_docs) | doc_intersect | title_docs
+                   | transcript_docs | set(toc_hits))
         if not all_ids:
             return empty
         ph = ','.join('?' * len(all_ids))
@@ -540,6 +620,21 @@ def _search_grouped_core(query: str, collection: str,
             if did in block_docs:
                 g = dict(block_docs[did])
                 g['channels'] = ['block_cooc']
+                if did in toc_hits:
+                    g['section_hits'] = section_hits.get(did, 0)
+                    g['section_path'] = toc_hits[did][0]['path']
+                    g['section_page'] = toc_hits[did][0]['start_page']
+                    g['section_kind'] = toc_hits[did][0]['page_kind']
+            elif did in toc_hits:
+                n0 = toc_hits[did][0]
+                g = {'doc_id': did, 'filename': m['filename'],
+                     'title': m['title'], 'cite_key': m['cite_key'],
+                     'hit_count': 0, 'best_rank': 0,
+                     'channels': ['toc'], 'expandable': False,
+                     'section_path': n0['path'],
+                     'section_page': n0['start_page'],
+                     'section_kind': n0['page_kind'],
+                     'section_count': len(toc_hits[did])}
             elif did in doc_intersect:
                 g = {'doc_id': did, 'filename': m['filename'],
                      'title': m['title'], 'cite_key': m['cite_key'],
@@ -556,9 +651,26 @@ def _search_grouped_core(query: str, collection: str,
                      'hit_count': 0, 'best_rank': 0,
                      'channels': ['transcript'], 'expandable': False}
             groups.append(g)
-        order = {'block_cooc': 0, 'doc_cooc': 1, 'title': 2, 'transcript': 3}
-        groups.sort(key=lambda g: (
-            order.get(g['channels'][0], 9), -g['hit_count'], g['best_rank']))
+        # 章节名命中 (toc) 强于跨块共现与书名: 目录是作者给的结构信号
+        order = {'block_cooc': 0, 'toc': 1, 'doc_cooc': 2,
+                 'title': 3, 'transcript': 4}
+        if toc_hits:
+            # 有目录命中时按「结构信号」优先: toc 组与范围内占比高的块组
+            # 排最前, 其余保持原通道序 (不改变无目录查询的排序)
+            def _sk(g):
+                hc = g.get('hit_count') or 0
+                sh = g.get('section_hits') or 0
+                ratio = sh / hc if hc else 0
+                structural = ('toc' in g['channels']
+                              or (hc and ratio >= 0.5))
+                return (0 if structural else 1,
+                        order.get(g['channels'][0], 9),
+                        -ratio, -hc, g['best_rank'])
+            groups.sort(key=_sk)
+        else:
+            groups.sort(key=lambda g: (
+                order.get(g['channels'][0], 9), -g['hit_count'],
+                g['best_rank']))
         return {'groups': groups[:max(1, int(limit))],
                 'total_docs': len(groups),
                 'total_blocks': total_blocks,
@@ -566,6 +678,7 @@ def _search_grouped_core(query: str, collection: str,
                     1 for g in groups if g['channels'] == ['doc_cooc']),
                 'title_docs': len(title_docs),
                 'transcript_docs': len(transcript_docs),
+                'toc_docs': len(toc_hits),
                 'truncated': len(groups) > max(1, int(limit)),
                 'relaxation': relaxation}
     finally:

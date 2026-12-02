@@ -600,6 +600,38 @@ def cmd_reindex(args):
             conn.close()
 
 
+def cmd_toc_index(args):
+    """重建目录树索引 (PageIndex 思路 P1, 2026-12-02)。
+
+    目录卡 (含 draft) + PDF 内嵌书签 → doc_toc_nodes/doc_toc_fts。
+    幂等: 每次按来源整篇替换; 书签需读原件, 无原件文献跳过。
+    """
+    from .db import init_db
+    from .toc import index_collection, toc_stats
+
+    colls = ([args.collection] if getattr(args, 'collection', None)
+             else list_collections())
+    if not colls:
+        print('暂无书架')
+        return
+    for coll in colls:
+        _require_collection(coll)
+        init_db(coll)
+        conn = get_conn(coll)
+        try:
+            st = index_collection(
+                conn, coll, bookmarks=not args.no_bookmarks, log=print)
+            print(f"{coll}: 卡 {st['cards']} 篇/{st['card_nodes']} 节点, "
+                  f"书签 {st['bookmarks']} 篇/{st['bookmark_nodes']} 节点, "
+                  f"无原件跳过 {st['skipped']}")
+            for r in toc_stats(conn):
+                print(f"  {r['source']:8s} {r['page_kind']:7s} "
+                      f"{r['docs']:4d} 篇 / {r['nodes']:5d} 节点 / "
+                      f"带页码 {r['paged']}")
+        finally:
+            conn.close()
+
+
 def cmd_gen(args):
     """LLM 生成: 卡片候选 (cards) / 知识地图 (wiki) / 实体库 (entities)."""
     from . import generate as G
@@ -729,6 +761,13 @@ def main():
         help='存量迁移: 书目数据删 urldate + 补入库日期 added (幂等)')
     p_fix.add_argument('-c', '--collection', help='限定书架 (缺省全部)')
 
+    p_ti = sub.add_parser(
+        'toc-index',
+        help='重建目录树索引 (目录卡 + PDF 书签; 幂等)')
+    p_ti.add_argument('-c', '--collection', help='限定书架 (缺省全部)')
+    p_ti.add_argument('--no-bookmarks', action='store_true',
+                      help='只导目录卡, 不读 PDF 书签')
+
     p_ri = sub.add_parser(
         'reindex',
         help='重建检索索引 raw/translit (召回契约步5; 幂等)')
@@ -789,6 +828,7 @@ def main():
         'fix-added': cmd_fix_added,
         'clean-orphans': cmd_clean_orphans,
         'reindex': cmd_reindex,
+        'toc-index': cmd_toc_index,
     }
     fn = dispatch.get(args.command)
     if fn:

@@ -327,6 +327,48 @@ def _migrate(conn):
             ON card_candidates(doc_id, status)
     """)
 
+    # ── 目录树索引 (2026-12-02 PageIndex 思路 P1) ──
+    # 每篇文献一棵目录树: 目录卡 + PDF 内嵌书签统一到一张表。
+    # page_kind 区分页码语义: pdf = PDF 页 (书签), printed = 原书页 (目录卡)。
+    # 范围加权只对 pdf 语义直接生效; printed 需 page_map 校准 (search 层处理)。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS doc_toc_nodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            parent_id INTEGER,
+            label TEXT NOT NULL,
+            category TEXT,
+            path TEXT,
+            start_page INTEGER,
+            end_page INTEGER,
+            page_kind TEXT DEFAULT 'pdf',
+            depth INTEGER DEFAULT 0,
+            source TEXT,
+            status TEXT DEFAULT 'reviewed',
+            seq INTEGER DEFAULT 0,
+            summary TEXT,
+            UNIQUE(doc_id, source, seq)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_toc_doc
+            ON doc_toc_nodes(doc_id, seq)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_toc_page
+            ON doc_toc_nodes(doc_id, page_kind, start_page, end_page)
+    """)
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS doc_toc_fts USING fts5(
+            node_id UNINDEXED,
+            doc_id UNINDEXED,
+            label,
+            path,
+            summary,
+            tokenize='trigram'
+        )
+    """)
+
     # ── 知识地图 Wiki (P6, 2026-10-18): collection 级编译产物 ──
     # 模型: 编译产物——LLM 一键生成, 无人审核, 可再生(清旧插新), 不入修订史。
     # stale 判定: wiki_status.base_edits < 当前 revision_log 总数 → 前端提示重新生成。

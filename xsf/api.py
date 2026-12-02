@@ -565,14 +565,18 @@ def _pm_forward(groups: list, default: str, printed: int) -> int:
 
 
 def _card_fts_sync(conn, card_id: int):
-    """卡内容变更后同步 cards_fts (reviewed 的 toc/entity 卡进索引, 其余移除)."""
+    """卡内容变更后同步 cards_fts (只收 reviewed entity 卡).
+
+    toc 卡自 2026-12-02 起走 doc_toc_nodes/doc_toc_fts (PageIndex 思路 P1),
+    不再进 cards_fts, 避免两套目录索引。
+    """
     from .db import _card_flat_text
     conn.execute("DELETE FROM cards_fts WHERE card_id = ?", (card_id,))
     row = conn.execute(
         "SELECT dc.id, dc.doc_id, dc.kind, dc.content, dc.status, d.title "
         "FROM doc_cards dc JOIN documents d ON d.id = dc.doc_id "
         "WHERE dc.id = ?", (card_id,)).fetchone()
-    if row and row["status"] == 'reviewed' and row["kind"] in ('toc', 'entity'):
+    if row and row["status"] == 'reviewed' and row["kind"] == 'entity':
         flat = _card_flat_text(row["kind"], row["content"])
         if flat:
             conn.execute(
@@ -891,6 +895,7 @@ async def api_search_grouped(collection: str, q: str,
                 "doc_cooc_docs": res['doc_cooc_docs'],
                 "title_docs": res.get('title_docs', 0),
                 "transcript_docs": res.get('transcript_docs', 0),
+                "toc_docs": res.get('toc_docs', 0),
                 "index_version": _index_version(collection),
                 "groups_truncated": res['truncated'],
                 "relaxation": res['relaxation'],
