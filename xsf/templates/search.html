@@ -219,9 +219,19 @@ function renderGroups(data){
     container.innerHTML='<div class="no-results">未找到匹配结果<br><span style="font-size:0.8rem;color:var(--text-muted);">已记入检索问题库；可在「实体图谱」页为相关实体补充别名后重试</span></div>';
     return;
   }
-  var truncNote=data.groups_truncated?'（命中文献超过 '+data.groups.length+' 篇，仅列前 '+data.groups.length+' 篇）':'';
-  countEl.innerHTML='共命中 '+data.total_blocks+' 块 · '+data.total_docs+' 篇文献 '+
-    truncNote+'<span class="engine-badge fts5">FTS5</span>';
+  var truncNote=data.groups_truncated?'（共 '+data.total_docs+' 篇，仅列前 '+data.groups.length+' 篇）':'';
+  var cocNote=(data.doc_cooc_docs>0)?'（其中 '+data.doc_cooc_docs+' 篇为跨块命中）':'';
+  countEl.innerHTML='共命中 '+data.total_blocks+' 块 · '+data.total_docs+' 篇文献'+
+    cocNote+' '+truncNote+'<span class="engine-badge fts5">FTS5</span>';
+  if(data.relaxation&&data.relaxation.length){
+    var rl=document.createElement('div');
+    rl.style.cssText='font-size:0.8rem;color:#b58900;margin:4px 0 0;';
+    rl.textContent='注意：'+data.relaxation.map(function(x){
+      var what=(x.step==='confusion_truncated')?'混淆变体':'繁简变体';
+      return '「'+x.token+'」'+what+'过多，仅查 '+(x.kept||0)+'/'+(x.total||0)+' 种';
+    }).join('；')+'——结果可能不全';
+    countEl.parentNode.insertBefore(rl, countEl.nextSibling);
+  }
   if(data.expanded){
     var expParts=[];
     Object.keys(data.expanded).forEach(function(k){
@@ -266,7 +276,7 @@ function renderGroups(data){
   }
   groupData=data.groups.map(function(g){
     return {doc_id:g.doc_id,title:g.title||g.filename,cite_key:g.cite_key,
-            hit_count:g.hit_count,loaded:0};
+            hit_count:g.hit_count,channels:g.channels||[],loaded:0};
   });
   groupData.forEach(function(g,i){ container.appendChild(buildGroupEl(i)); });
 }
@@ -284,7 +294,7 @@ function buildGroupEl(i){
       '<span class="dg-toggle">▸</span>'+
       '<span class="dg-title" title="'+attrEsc(g.title)+'">'+escapeHtml(g.title||('文档 #'+g.doc_id))+'</span>'+
       (g.cite_key?'<span class="badge">['+escapeHtml(g.cite_key)+']</span>':'')+
-      '<span class="dg-count">'+g.hit_count+' 块命中</span>'+
+      '<span class="dg-count">'+((g.channels&&g.channels.indexOf('doc_cooc')>=0&&g.channels.indexOf('block_cooc')<0)?'跨块命中':(g.hit_count+' 块命中'))+'</span>'+
     '</div>'+
     '<div class="doc-group-body" id="dgb'+i+'" style="display:none"><div id="dgl'+i+'"></div></div>';
   return div;

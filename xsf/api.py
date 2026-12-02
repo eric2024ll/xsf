@@ -784,10 +784,11 @@ async def api_search(collection: str, q: str, limit: int = 20,
     if bad is not None:
         return bad
     try:
+        _meta = {}
         results = search(q, collection=collection, limit=limit,
                          offset=offset, source_type=source_type,
                          doc_id=doc_id, label=label, exclude=exclude,
-                         year_from=year_from, year_to=year_to)
+                         year_from=year_from, year_to=year_to, meta=_meta)
         out = []
         for r in results:
             lines = get_block_lines(
@@ -818,14 +819,15 @@ async def api_search(collection: str, q: str, limit: int = 20,
                 "cards": _card_hits(collection, q),
                 "wiki": _wiki_hits(collection, q),
                 "total": total, "offset": offset, "limit": limit,
-                "has_more": offset + len(out) < total}
+                "has_more": offset + len(out) < total,
+                "relaxation": _meta.get('relaxation', [])}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
 @app.get("/collections/{collection}/search-grouped")
 async def api_search_grouped(collection: str, q: str,
-                             source_type: str = None, limit: int = 200,
+                             source_type: str = None, limit: int = 2000,
                              label: str = None, exclude: str = None,
                              year_from: int = None, year_to: int = None):
     """按文档聚合的搜索结果: 命中文献列表 + 每篇命中块数.
@@ -836,14 +838,14 @@ async def api_search_grouped(collection: str, q: str,
     if bad is not None:
         return bad
     try:
-        groups = search_grouped(q, collection=collection,
-                                source_type=source_type, limit=limit,
-                                label=label, exclude=exclude,
-                                year_from=year_from, year_to=year_to)
-        stats = count_hits(q, collection=collection, source_type=source_type,
-                           label=label, exclude=exclude,
-                           year_from=year_from, year_to=year_to)
-        if stats["docs"] == 0:
+        res = search_grouped(q, collection=collection,
+                             source_type=source_type, limit=limit,
+                             label=label, exclude=exclude,
+                             year_from=year_from, year_to=year_to)
+        groups = res['groups']
+        total_docs = res['total_docs']
+        total_blocks = res['total_blocks']
+        if total_docs == 0:
             _record_miss(collection, q, 0, 'web')
         from .search import expansions_for
         expanded = expansions_for(q, collection)
@@ -861,7 +863,7 @@ async def api_search_grouped(collection: str, q: str,
             except Exception:
                 ann_hits = []
         event_id = _record_search_event(
-            collection, q, stats["docs"], len(entities or []),
+            collection, q, total_docs, len(entities or []),
             len(wiki or []), len(cards or []), bool(expanded))
         return {"query": q, "collection": collection,
                 "groups": groups,
@@ -871,8 +873,10 @@ async def api_search_grouped(collection: str, q: str,
                 "entities": entities,
                 "annotations": ann_hits,
                 "event_id": event_id,
-                "total_blocks": stats["blocks"], "total_docs": stats["docs"],
-                "groups_truncated": len(groups) >= limit}
+                "total_blocks": total_blocks, "total_docs": total_docs,
+                "doc_cooc_docs": res['doc_cooc_docs'],
+                "groups_truncated": res['truncated'],
+                "relaxation": res['relaxation']}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 

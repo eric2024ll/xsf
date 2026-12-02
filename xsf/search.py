@@ -154,53 +154,84 @@ def _query_tokens(query: str) -> list[str]:
     return tokens
 
 
+def _fts_plan_parts(query: str) -> tuple[list[str], list[list[str]], list]:
+    """检索计划分解 (2026-12-02 召回契约): 逐 token 的 FTS 段与短词 LIKE 组,
+    附变体截断的 relaxation 记录。
+
+    返回 (parts, like_groups, relaxation):
+      parts: 每 token 的 OR-of-variants FTS 短语组 — 块级用 AND 连接,
+             文档级逐组查询后交集 (双通道共用同一份变体口径)
+      like_groups: 1-2 字 token 的变体组 (组内 OR)
+      relaxation: [{'step': 'variant_truncated'|'confusion_truncated',
+                    'token', 'kept', 'total'}] — 不静默降级 (不变量 2)
+    """
+    tokens = _query_tokens(query)
+    if not tokens:
+        return [], [], []
+    parts, like_groups, relaxation = [], [], []
+    for t in tokens:
+        variants = sorted(_all_variants(t))
+        if len(variants) > 32:
+            relaxation.append({'step': 'variant_truncated', 'token': t,
+                               'kept': 1, 'total': len(variants)})
+            variants = [t]
+        # B1: 词内含混淆表字符才追加单位置替换变体 (无混淆字符的行为零变化)
+        if _CONFUSIONS:
+            conf = _confusion_variants(t, variants)
+            if conf:
+                budget = max(0, 48 - len(variants))
+                if len(conf) > budget:
+                    relaxation.append({'step': 'confusion_truncated',
+                                       'token': t, 'kept': budget,
+                                       'total': len(conf)})
+                variants = variants + conf[:budget]
+        if len(t) >= 3:
+            parts.append('(' + ' OR '.join(f'"{v}"' for v in variants) + ')')
+        else:
+            like_groups.append(variants)
+    return parts, like_groups, relaxation
+
+
 def _fts_plan_plain(query: str) -> tuple[str, list[str]]:
     """trigram 检索计划 (无实体扩展): (MATCH 表达式 or '', 短词 LIKE 兜底变体表).
 
     blocks_fts 为 trigram tokenizer: ≥3 字段走 FTS 短语 (bm25);
     1-2 字段 FTS 命不中, 收集繁简变体交由 LIKE 过滤。
     """
-    tokens = _query_tokens(query)
-    if not tokens:
-        return '', []
-    parts, like_groups = [], []
-    for t in tokens:
-        variants = sorted(_all_variants(t))
-        if len(variants) > 32:
-            variants = [t]
-        # B1: 词内含混淆表字符才追加单位置替换变体 (无混淆字符的行为零变化)
-        if _CONFUSIONS:
-            conf = _confusion_variants(t, variants)
-            if conf:
-                variants = variants + conf[:max(0, 48 - len(variants))]
-        if len(t) >= 3:
-            parts.append('(' + ' OR '.join(f'"{v}"' for v in variants) + ')')
-        else:
-            like_groups.append(variants)
-    match_expr = ' AND '.join(parts)
-    return match_expr, like_groups
+    parts, like_groups, _ = _fts_plan_parts(query)
+    return ' AND '.join(parts), like_groups
 
 
-def _fts_plan(query: str, expansions: dict = None) -> tuple[str, list[str]]:
-    """检索计划。expansions ({词: [实体其它名称]}) 非空时按「名称原子」扩展:
+def _fts_plan_ex(query: str, expansions: dict = None
+                ) -> tuple[str, list[str], list]:
+    """检索计划 + relaxation (2026-12-02 召回契约 §3)。
 
+    expansions ({词: [实体其它名称]}) 非空时按「名称原子」扩展:
     以整条查询命中实体为前提, 把「查询词 + 该实体全部名称」各作为一个短语,
     整体 OR —— 避免把别名拆成子词后被 AND/LIKE 组合误杀。
-    仅取 ≥3 字的名称 (trigram 可匹配)。
+    仅取 ≥3 字的名称 (trigram 可匹配)。alias 路径无逐词变体上限,
+    relaxation 恒为空 (整条 OR, 不存在截断)。
     """
     names = [query]
     for vs in (expansions or {}).values():
         names.extend(vs)
     names = [n.strip() for n in names if n and n.strip()]
     if expansions and len(names) > 1:
-        parts = []
+        alias_parts = []
         for n in names:
             vs = [v for v in sorted(_all_variants(n)) if len(v) >= 3]
             if vs:
-                parts.append('(' + ' OR '.join(f'"{v}"' for v in vs) + ')')
-        if parts:
-            return ' OR '.join(parts), []
-    return _fts_plan_plain(query)
+                alias_parts.append('(' + ' OR '.join(f'"{v}"' for v in vs) + ')')
+        if alias_parts:
+            return ' OR '.join(alias_parts), [], []
+    parts, like_groups, relaxation = _fts_plan_parts(query)
+    return ' AND '.join(parts), like_groups, relaxation
+
+
+def _fts_plan(query: str, expansions: dict = None) -> tuple[str, list[str]]:
+    """兼容包装: 返回 (MATCH 表达式, 短词 LIKE 组)。"""
+    match_expr, like_terms, _ = _fts_plan_ex(query, expansions)
+    return match_expr, like_terms
 
 
 def _fts_where(match_expr: str, like_groups: list[list[str]],
@@ -329,17 +360,23 @@ def search(query: str, collection: str,
            limit: int = 20, offset: int = 0,
            source_type: str = None, doc_id: int = None,
            label: str = None, exclude: str = None,
-           year_from: int = None, year_to: int = None) -> list[dict]:
+           year_from: int = None, year_to: int = None,
+           meta: dict = None) -> list[dict]:
     """全文搜索，返回匹配块列表 (rank 序, 分页).
 
     source_type: 'primary'/'secondary'/'reference' 之一，用于按来源类型过滤。
     doc_id: 给定时只搜该文档 (用于分组视图展开单篇)。
     label/exclude: 块标签白/黑名单 (逗号分隔), 批 A2 (2026-11-05)。
     year_from/year_to: bib_data 年份范围 (未填日期文献不命中)。
+    meta: 传入 dict 时回填 {'relaxation': [...]} (变体截断显式报告,
+          召回契约不变量 2; 2026-12-02)。
     """
     conn = get_conn(collection)
     try:
-        match_expr, like_terms = _fts_plan(query, _entity_expansions(conn, query))
+        match_expr, like_terms, relaxation = _fts_plan_ex(
+            query, _entity_expansions(conn, query))
+        if meta is not None:
+            meta['relaxation'] = relaxation
         if not match_expr and not like_terms:
             return []
 
@@ -391,25 +428,35 @@ def count_hits(query: str, collection: str,
 
 
 def search_grouped(query: str, collection: str,
-                   source_type: str = None, limit: int = 200,
+                   source_type: str = None, limit: int = 2000,
                    label: str = None, exclude: str = None,
-                   year_from: int = None, year_to: int = None) -> list[dict]:
-    """按文档聚合命中: 每篇的命中块数 + 最佳 rank.
+                   year_from: int = None, year_to: int = None) -> dict:
+    """按文档聚合命中 (召回契约 2026-12-02): 双通道并集 + 通道标注。
 
-    排序: 命中块数降序, 同数按最佳 rank. 供搜索页分组视图.
+    - block_cooc: 块级 AND (原有语义, 词同块共现, 强证据)
+    - doc_cooc: 文档级共现 (逐词文档级交集, 补回跨块漏检, 弱证据)
+    排序: block_cooc 在前 (命中块数降序/最佳 rank), doc_cooc 在后。
+
+    返回 {'groups', 'total_docs', 'total_blocks', 'doc_cooc_docs',
+          'truncated', 'relaxation'}；groups 截断于 limit, 总数不受截断影响。
     """
     extra_where, filter_params = _search_filters(
         source_type, None, label, exclude, year_from, year_to)
 
     conn = get_conn(collection)
     try:
-        match_expr, like_terms = _fts_plan(query, _entity_expansions(conn, query))
+        match_expr, like_terms, relaxation = _fts_plan_ex(
+            query, _entity_expansions(conn, query))
+        empty = {'groups': [], 'total_docs': 0, 'total_blocks': 0,
+                 'doc_cooc_docs': 0, 'truncated': False,
+                 'relaxation': relaxation}
         if not match_expr and not like_terms:
-            return []
+            return empty
+
+        # ① 块级通道 (AND, 词同块共现)
         fts_where, fts_params = _fts_where(match_expr, like_terms)
         rank_sel = ('MIN(f.rank) AS best_rank' if match_expr
                     else 'MIN(f.rowid) AS best_rank')
-        rank_ord = 'best_rank ASC'
         rows = conn.execute(
             f'''SELECT f.doc_id, d.filename, d.title, d.cite_key,
                        COUNT(*) AS hit_count, {rank_sel}
@@ -417,14 +464,64 @@ def search_grouped(query: str, collection: str,
                 JOIN documents d ON d.id = f.doc_id
                 WHERE {fts_where}{extra_where}
                 GROUP BY f.doc_id
-                ORDER BY hit_count DESC, {rank_ord}
-                LIMIT ?''',
-            fts_params + filter_params + [limit]
+                ORDER BY hit_count DESC, best_rank ASC''',
+            fts_params + filter_params
         ).fetchall()
+        block_docs = {r['doc_id']: dict(r) for r in rows}
+        total_blocks = sum(r['hit_count'] for r in rows)
+
+        # ② 文档级通道 (plain plan, 逐 token 文档级交集; 与 alias 扩展正交)
+        parts, like_groups, _ = _fts_plan_parts(query)
+        doc_sets = []
+        for part in parts:
+            doc_sets.append({r[0] for r in conn.execute(
+                f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
+                f'JOIN documents d ON d.id = f.doc_id '
+                f'WHERE blocks_fts MATCH ?{extra_where}',
+                [part] + filter_params)})
+        for variants in like_groups:
+            cond, vparams = _fts_where('', [variants])
+            doc_sets.append({r[0] for r in conn.execute(
+                f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
+                f'JOIN documents d ON d.id = f.doc_id '
+                f'WHERE {cond}{extra_where}',
+                vparams + filter_params)})
+        doc_intersect = (set.intersection(*doc_sets) if doc_sets else set())
+
+        # ③ 并集 + 通道标注
+        all_ids = set(block_docs) | doc_intersect
+        if not all_ids:
+            return empty
+        ph = ','.join('?' * len(all_ids))
+        meta = {r['id']: r for r in conn.execute(
+            f'SELECT id, filename, title, cite_key FROM documents '
+            f'WHERE id IN ({ph})', list(all_ids))}
+        groups = []
+        for did in all_ids:
+            m = meta.get(did)
+            if m is None:
+                continue
+            if did in block_docs:
+                g = dict(block_docs[did])
+                g['channels'] = ['block_cooc']
+            else:
+                g = {'doc_id': did, 'filename': m['filename'],
+                     'title': m['title'], 'cite_key': m['cite_key'],
+                     'hit_count': 0, 'best_rank': 0,
+                     'channels': ['doc_cooc']}
+            groups.append(g)
+        groups.sort(key=lambda g: (
+            0 if 'block_cooc' in g['channels'] else 1,
+            -g['hit_count'], g['best_rank']))
+        return {'groups': groups[:max(1, int(limit))],
+                'total_docs': len(groups),
+                'total_blocks': total_blocks,
+                'doc_cooc_docs': sum(
+                    1 for g in groups if 'block_cooc' not in g['channels']),
+                'truncated': len(groups) > max(1, int(limit)),
+                'relaxation': relaxation}
     finally:
         conn.close()
-
-    return [dict(r) for r in rows]
 
 
 def expansions_for(query: str, collection: str) -> dict:
