@@ -90,6 +90,10 @@
       <input type="text" id="searchInput" placeholder="输入搜索词..." autocomplete="off" value="{{ q }}">
       <button type="button" id="searchBtn" onclick="doSearch()">搜索</button>
       <button type="button" onclick="toggleStats()" title="检索效用统计">统计</button>
+      <label style="font-size:0.82rem;display:flex;align-items:center;gap:4px;"
+             title="对已召回文献的目录树做 AI 选章 (约 3-8 秒)">
+        <input type="checkbox" id="deepToggle"> 深度
+      </label>
     </div>
     <div class="st-filter-row" style="display:flex;gap:8px;margin-top:8px;align-items:center;font-size:0.82rem;flex-wrap:wrap;">
       <label>块范围
@@ -197,6 +201,7 @@ async function doFtsSearch(q){
   var base='/collections/'+encodeURIComponent(currentCollection)+'/';
   try{
     var ps=new URLSearchParams({q:q});
+    if(document.getElementById('deepToggle').checked){ps.append('deep','1');}
     Object.entries(filterParams()).forEach(function(kv){ps.append(kv[0],kv[1]);});
     var res=await fetch(base+'search-grouped?'+ps);
     var data=await res.json();
@@ -303,6 +308,7 @@ function renderGroups(data){
     return {doc_id:g.doc_id,title:g.title||g.filename,cite_key:g.cite_key,
             hit_count:g.hit_count,channels:g.channels||[],
             section_hits:g.section_hits||0,section_page:g.section_page,
+            deep_picked:g.deep_picked||false,
             section_path:g.section_path,section_count:g.section_count,
             expandable:(g.expandable!==false),loaded:0};
   });
@@ -334,6 +340,7 @@ function buildGroupEl(i){
       '<span class="dg-title" title="'+attrEsc(g.title)+'">'+escapeHtml(g.title||('文档 #'+g.doc_id))+'</span>'+
       (g.cite_key?'<span class="badge">['+escapeHtml(g.cite_key)+']</span>':'')+
       '<span class="dg-count">'+_chLabel(g)+
+        (g.deep_picked?' <span class="dg-sub" title="AI 在目录树上选中的章节">AI选章</span>':'')+
         (g.section_hits?' <span class="dg-sub" title="'+
           attrEsc(g.section_path||'')+'">章节内 '+g.section_hits+'</span>':'')+
       '</span>'+

@@ -508,7 +508,8 @@ def count_hits(query: str, collection: str,
 def _search_grouped_core(query: str, collection: str,
                         source_type: str = None, limit: int = 2000,
                    label: str = None, exclude: str = None,
-                   year_from: int = None, year_to: int = None) -> dict:
+                   year_from: int = None, year_to: int = None,
+                   deep: bool = False, provider_id: str = None) -> dict:
     """按文档聚合命中 (召回契约 2026-12-02): 双通道并集 + 通道标注。
 
     - block_cooc: 块级 AND (原有语义, 词同块共现, 强证据)
@@ -578,7 +579,6 @@ def _search_grouped_core(query: str, collection: str,
         toc_hits = _toc_hits(conn, query)
         section_hits = (_section_hits(conn, match_expr, like_terms, toc_hits)
                         if toc_hits else {})
-
         # ④ 题名 / 转录通道 (2026-12-02 步5): 整句 LIKE, 书目/转录量级小不走 FTS
         probe = ''.join(_query_tokens(query)) or query.strip()
         title_docs, transcript_docs = set(), set()
@@ -603,6 +603,34 @@ def _search_grouped_core(query: str, collection: str,
             except sqlite3.OperationalError:
                 pass
 
+        deep_docs = set()
+        if deep:
+            # P3 深度模式: 对已召回文献的目录树做一次 LLM 选节点,
+            # 只补结构信号, 不改变全库召回 (不做前置路由)
+            cand_ids, seen = [], set()
+            for i in (list(block_docs) + list(doc_intersect)
+                      + list(title_docs) + list(toc_hits)):
+                if i not in seen:
+                    seen.add(i)
+                    cand_ids.append(i)
+            cand_ids = cand_ids[:8]
+            cand = [{'doc_id': i,
+                     'title': (block_docs.get(i) or {}).get('title') or ''}
+                    for i in cand_ids]
+            from .toc_deep import deep_pick
+            picks = deep_pick(conn, query, cand, provider_id)
+            if picks:
+                nids = [n for v in picks.values() for n in v]
+                ph = ','.join('?' * len(nids))
+                for r in conn.execute(
+                        f"SELECT id, doc_id, label, path, start_page, "
+                        f"end_page, page_kind, status, source, depth "
+                        f"FROM doc_toc_nodes WHERE id IN ({ph})", nids):
+                    toc_hits.setdefault(r['doc_id'], []).append(dict(r))
+                section_hits = _section_hits(
+                    conn, match_expr, like_terms, toc_hits)
+                deep_docs = set(picks)
+
         # ⑤ 并集 + 通道标注
         all_ids = (set(block_docs) | doc_intersect | title_docs
                    | transcript_docs | set(toc_hits))
@@ -622,6 +650,7 @@ def _search_grouped_core(query: str, collection: str,
                 g['channels'] = ['block_cooc']
                 if did in toc_hits:
                     g['section_hits'] = section_hits.get(did, 0)
+                    g['deep_picked'] = did in deep_docs
                     g['section_path'] = toc_hits[did][0]['path']
                     g['section_page'] = toc_hits[did][0]['start_page']
                     g['section_kind'] = toc_hits[did][0]['page_kind']
@@ -634,7 +663,8 @@ def _search_grouped_core(query: str, collection: str,
                      'section_path': n0['path'],
                      'section_page': n0['start_page'],
                      'section_kind': n0['page_kind'],
-                     'section_count': len(toc_hits[did])}
+                     'section_count': len(toc_hits[did]),
+                     'deep_picked': did in deep_docs}
             elif did in doc_intersect:
                 g = {'doc_id': did, 'filename': m['filename'],
                      'title': m['title'], 'cite_key': m['cite_key'],
@@ -654,7 +684,7 @@ def _search_grouped_core(query: str, collection: str,
         # 章节名命中 (toc) 强于跨块共现与书名: 目录是作者给的结构信号
         order = {'block_cooc': 0, 'toc': 1, 'doc_cooc': 2,
                  'title': 3, 'transcript': 4}
-        if toc_hits:
+        if toc_hits or deep_docs:
             # 有目录命中时按「结构信号」优先: toc 组与范围内占比高的块组
             # 排最前, 其余保持原通道序 (不改变无目录查询的排序)
             def _sk(g):
@@ -782,7 +812,8 @@ def search_grouped(query: str, collection: str,
                    source_type: str = None, limit: int = 2000,
                    label: str = None, exclude: str = None,
                    year_from: int = None, year_to: int = None,
-                   relax: bool = True) -> dict:
+                   relax: bool = True, deep: bool = False,
+                   provider_id: str = None) -> dict:
     """双通道分组检索 + 零命中降级链 (召回契约步 4)。
 
     零命中时按序尝试 (每次尝试都记入 relaxation):
@@ -793,7 +824,8 @@ def search_grouped(query: str, collection: str,
     drop_rare 成功时带 effective_query 供块级展开复用。
     """
     res = _search_grouped_core(query, collection, source_type, limit,
-                               label, exclude, year_from, year_to)
+                               label, exclude, year_from, year_to,
+                               deep=deep, provider_id=provider_id)
     if res['total_docs'] or not relax:
         return res
 

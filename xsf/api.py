@@ -847,7 +847,8 @@ def _index_version(collection: str):
 async def api_search_grouped(collection: str, q: str,
                              source_type: str = None, limit: int = 2000,
                              label: str = None, exclude: str = None,
-                             year_from: int = None, year_to: int = None):
+                             year_from: int = None, year_to: int = None,
+                             deep: int = 0, provider_id: str = None):
     """按文档聚合的搜索结果: 命中文献列表 + 每篇命中块数.
 
     前端分组视图用: 先展示全部命中文献, 展开单篇再调 /search?doc_id=.
@@ -859,7 +860,8 @@ async def api_search_grouped(collection: str, q: str,
         res = search_grouped(q, collection=collection,
                              source_type=source_type, limit=limit,
                              label=label, exclude=exclude,
-                             year_from=year_from, year_to=year_to)
+                             year_from=year_from, year_to=year_to,
+                             deep=bool(deep), provider_id=provider_id)
         groups = res['groups']
         total_docs = res['total_docs']
         total_blocks = res['total_blocks']
