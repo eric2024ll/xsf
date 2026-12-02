@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from itertools import product
 from pathlib import Path
 
@@ -446,6 +447,92 @@ def _search_filters(source_type: str, doc_id: int, label: str = None,
     return extra_where, params
 
 
+# ── 检索覆盖率 (判定层先验, 2026-12-03) ────────────────
+# 回答「这次检索覆盖了什么分母」: 全库多少篇、多少篇无文本、
+# 哪些增强通道为空、哪些过滤器在起作用。零命中时同样返回。
+
+_COV_CACHE = {}      # {(collection, index_version): (ts, data)}
+_COV_TTL = 60.0      # 秒; 入库会改 docs_total 但 index_version 不变
+
+
+def _table_count(conn, table: str, where: str = '') -> int:
+    try:
+        sql = f"SELECT COUNT(*) FROM {table}"
+        if where:
+            sql += f" WHERE {where}"
+        return conn.execute(sql).fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0
+
+
+def shelf_coverage(conn, collection: str, label: str = None,
+                   exclude: str = None, year_from=None,
+                   year_to=None) -> dict:
+    """单书架覆盖率快照 (缓存 60s; reindex 预写的计数优先)。
+
+    docs_no_text: 全库口径 (不随 label/exclude 变) —— 分母要稳定,
+    排除效果由 labels_excluded 说明。
+    """
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM index_meta"))
+    except sqlite3.OperationalError:
+        meta = {}
+    version = f"{meta.get('built_at', '')}|{meta.get('schema', '')}"
+    key = (collection, version)
+    now = time.time()
+    hit = _COV_CACHE.get(key)
+    if hit and now - hit[0] < _COV_TTL:
+        return dict(hit[1])
+
+    total = _table_count(conn, 'documents')
+    no_text = None
+    try:
+        pre = int(meta.get('docs_no_text'))
+        pre_total = int(meta.get('docs_total'))
+        if pre >= 0 and pre_total == total:
+            no_text = pre          # reindex 预写且篇数未变
+    except (TypeError, ValueError):
+        no_text = None
+    if no_text is None:
+        # 同上: 一次 DISTINCT 代替逐篇 NOT EXISTS (FTS doc_id 无索引)
+        have = conn.execute(
+            "SELECT COUNT(DISTINCT doc_id) FROM blocks_fts").fetchone()[0]
+        no_text = max(0, total - have)
+
+    ent = _table_count(conn, 'entities')
+    cards = _table_count(conn, 'doc_cards',
+                         "kind = 'entity' AND status = 'reviewed'")
+    ann = _table_count(conn, 'annotations')
+    toc = _table_count(conn, 'doc_toc_nodes')
+    fields = []
+    if toc == 0:
+        fields.append('toc')
+    if ent == 0:
+        fields.append('entities')
+    if cards == 0:
+        fields.append('doc_cards')
+    if ann == 0:
+        fields.append('annotations')
+
+    data = {
+        'docs_total': total,
+        'docs_searchable': total - no_text,
+        'docs_no_text': no_text,
+        'shelves_searched': [collection],
+        'shelves_skipped': [],
+        'labels_excluded': {
+            'label': label, 'exclude': exclude,
+            'year_from': year_from, 'year_to': year_to},
+        'fields_not_indexed': fields,
+        'enhancement': {'entities': ent, 'doc_cards_reviewed': cards,
+                        'annotations': ann, 'toc_nodes': toc},
+    }
+    _COV_CACHE[key] = (now, data)
+    if len(_COV_CACHE) > 64:
+        _COV_CACHE.clear()
+    return dict(data)
+
+
 def search(query: str, collection: str,
            limit: int = 20, offset: int = 0,
            source_type: str = None, doc_id: int = None,
@@ -467,6 +554,8 @@ def search(query: str, collection: str,
             query, _entity_expansions(conn, query))
         if meta is not None:
             meta['relaxation'] = relaxation
+            meta['coverage'] = shelf_coverage(
+                conn, collection, label, exclude, year_from, year_to)
         if not match_expr and not like_terms:
             return []
 
@@ -538,9 +627,12 @@ def _search_grouped_core(query: str, collection: str,
     try:
         match_expr, like_terms, relaxation = _fts_plan_ex(
             query, _entity_expansions(conn, query))
+        cov = shelf_coverage(conn, collection, label, exclude,
+                             year_from, year_to)
         empty = {'groups': [], 'total_docs': 0, 'total_blocks': 0,
                  'doc_cooc_docs': 0, 'title_docs': 0, 'transcript_docs': 0,
-                 'toc_docs': 0, 'truncated': False, 'relaxation': relaxation}
+                 'toc_docs': 0, 'truncated': False, 'relaxation': relaxation,
+                 'coverage': cov}
         if not match_expr and not like_terms:
             return empty
 
@@ -729,7 +821,8 @@ def _search_grouped_core(query: str, collection: str,
                 'transcript_docs': len(transcript_docs),
                 'toc_docs': len(toc_hits),
                 'truncated': len(groups) > max(1, int(limit)),
-                'relaxation': relaxation}
+                'relaxation': relaxation,
+                'coverage': cov}
     finally:
         conn.close()
 

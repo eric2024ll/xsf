@@ -51,7 +51,7 @@ def search(query: str, collection: str = "", limit: int = 10) -> str:
     Returns:
         JSON: {engine, collection, count, results: [{doc_id, title, cite_key,
         page_num, text, collection}], totals_per_shelf}
-        单书架时行为不变; 实体/wiki 命中组不进本工具 (保持书架域, 见检索设计 3.0)
+        单书架时行为不变; 实体命中组不进本工具 (保持书架域, 见检索设计 3.0)
     """
     import json as _json
 

@@ -594,7 +594,7 @@ def cmd_reindex(args):
         conn = get_conn(coll)
         try:
             n = rebuild_blocks_fts(conn, clean=True)
-            _write_index_meta(conn)
+            _write_index_meta(conn, force=True)
             print(f'{coll}: blocks_fts {n} 行, raw/translit 已重建')
         finally:
             conn.close()

@@ -834,7 +834,8 @@ async def api_search(collection: str, q: str, limit: int = 20,
                 "cards": _card_hits(collection, q),
                 "total": total, "offset": offset, "limit": limit,
                 "has_more": offset + len(out) < total,
-                "relaxation": _meta.get('relaxation', [])}
+                "relaxation": _meta.get('relaxation', []),
+                "coverage": _meta.get('coverage')}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 
@@ -908,6 +909,7 @@ async def api_search_grouped(collection: str, q: str,
                 "toc_docs": res.get('toc_docs', 0),
                 "index_version": _index_version(collection),
                 "groups_truncated": res['truncated'],
+                "coverage": res.get('coverage'),
                 "relaxation": res['relaxation'],
                 "relaxed": res.get('relaxed', False),
                 "effective_query": res.get('effective_query')}

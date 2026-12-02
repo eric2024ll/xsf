@@ -747,8 +747,12 @@ def backfill_blocks_raw(conn, doc_ids=None, clean: bool = False):
     conn.commit()
 
 
-def _write_index_meta(conn):
-    """记录索引构建参数 (召回契约 §5 index_version 的事实源)。"""
+def _write_index_meta(conn, force: bool = False):
+    """记录索引构建参数 + 覆盖率先验 (召回契约 §5 / 步7)。
+
+    force=True (reindex) 重算 docs_no_text 等计数; init_db 调用走
+    复用路径 (篇数未变则跳过全库 NOT EXISTS, 避免每次启动扫 60 万块)。
+    """
     import time as _time
     conn.execute("""CREATE TABLE IF NOT EXISTS index_meta (
         key TEXT PRIMARY KEY, value TEXT)""")
@@ -757,9 +761,43 @@ def _write_index_meta(conn):
         jieba_ver = getattr(jieba, '__version__', 'unknown')
     except Exception:
         jieba_ver = 'unknown'
+    total = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    kv = {k: v for k, v in conn.execute(
+        "SELECT key, value FROM index_meta")}
+    no_text = None
+    if not force:
+        try:
+            if int(kv.get('docs_total')) == total:
+                no_text = int(kv.get('docs_no_text'))
+        except (TypeError, ValueError):
+            no_text = None
+    if no_text is None:
+        # blocks_fts.doc_id 是 UNINDEXED 列, 逐篇 NOT EXISTS 会全扫 N 次;
+        # 一次 COUNT(DISTINCT doc_id) 再相减 (60 万块约 0.3s)。
+        have = conn.execute(
+            "SELECT COUNT(DISTINCT doc_id) FROM blocks_fts").fetchone()[0]
+        no_text = max(0, total - have)
+
+    def _cnt(table, where=''):
+        try:
+            sql = f"SELECT COUNT(*) FROM {table}"
+            if where:
+                sql += f" WHERE {where}"
+            return conn.execute(sql).fetchone()[0]
+        except sqlite3.OperationalError:
+            return 0
+    enh = {'entities': _cnt('entities'),
+           'doc_cards_reviewed': _cnt(
+               'doc_cards', "kind = 'entity' AND status = 'reviewed'"),
+           'annotations': _cnt('annotations'),
+           'toc_nodes': _cnt('doc_toc_nodes')}
     for k, v in (('schema', '4'),
                  ('built_at', _time.strftime('%Y-%m-%d %H:%M:%S')),
-                 ('jieba', str(jieba_ver))):
+                 ('jieba', str(jieba_ver)),
+                 ('docs_total', str(total)),
+                 ('docs_no_text', str(no_text)),
+                 ('enhancement', __import__('json').dumps(
+                     enh, ensure_ascii=False))):
         conn.execute(
             "INSERT INTO index_meta(key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, v))
