@@ -876,7 +876,9 @@ async def api_search_grouped(collection: str, q: str,
                 "total_blocks": total_blocks, "total_docs": total_docs,
                 "doc_cooc_docs": res['doc_cooc_docs'],
                 "groups_truncated": res['truncated'],
-                "relaxation": res['relaxation']}
+                "relaxation": res['relaxation'],
+                "relaxed": res.get('relaxed', False),
+                "effective_query": res.get('effective_query')}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 

@@ -427,8 +427,8 @@ def count_hits(query: str, collection: str,
     return {"blocks": row["blocks"], "docs": row["docs"]}
 
 
-def search_grouped(query: str, collection: str,
-                   source_type: str = None, limit: int = 2000,
+def _search_grouped_core(query: str, collection: str,
+                        source_type: str = None, limit: int = 2000,
                    label: str = None, exclude: str = None,
                    year_from: int = None, year_to: int = None) -> dict:
     """按文档聚合命中 (召回契约 2026-12-02): 双通道并集 + 通道标注。
@@ -472,21 +472,29 @@ def search_grouped(query: str, collection: str,
 
         # ② 文档级通道 (plain plan, 逐 token 文档级交集; 与 alias 扩展正交)
         parts, like_groups, _ = _fts_plan_parts(query)
-        doc_sets = []
+        doc_intersect = None
         for part in parts:
-            doc_sets.append({r[0] for r in conn.execute(
+            s = {r[0] for r in conn.execute(
                 f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
                 f'JOIN documents d ON d.id = f.doc_id '
                 f'WHERE blocks_fts MATCH ?{extra_where}',
-                [part] + filter_params)})
-        for variants in like_groups:
-            cond, vparams = _fts_where('', [variants])
-            doc_sets.append({r[0] for r in conn.execute(
-                f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
-                f'JOIN documents d ON d.id = f.doc_id '
-                f'WHERE {cond}{extra_where}',
-                vparams + filter_params)})
-        doc_intersect = (set.intersection(*doc_sets) if doc_sets else set())
+                [part] + filter_params)}
+            doc_intersect = s if doc_intersect is None else (doc_intersect & s)
+            if not doc_intersect:
+                break
+        if doc_intersect is None or doc_intersect:
+            for variants in like_groups:
+                cond, vparams = _fts_where('', [variants])
+                s = {r[0] for r in conn.execute(
+                    f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
+                    f'JOIN documents d ON d.id = f.doc_id '
+                    f'WHERE {cond}{extra_where}',
+                    vparams + filter_params)}
+                doc_intersect = (s if doc_intersect is None
+                                 else (doc_intersect & s))
+                if not doc_intersect:
+                    break
+        doc_intersect = doc_intersect or set()
 
         # ③ 并集 + 通道标注
         all_ids = set(block_docs) | doc_intersect
@@ -522,6 +530,190 @@ def search_grouped(query: str, collection: str,
                 'relaxation': relaxation}
     finally:
         conn.close()
+
+
+# ── 零命中降级链 (召回契约步 4, 2026-12-02) ─────────────
+
+def _token_term(token: str):
+    """单 token 的检索原子: ('fts', expr) 或 ('like', variants)。"""
+    variants = sorted(_all_variants(token))
+    if not variants:
+        return None
+    if len(token) >= 3:
+        return ('fts', '(' + ' OR '.join(f'"{v}"' for v in variants) + ')')
+    return ('like', variants)
+
+
+def _token_doc_freq(conn, token: str, extra_where: str, params: list) -> int:
+    """单 token 的文档频次 (与主路同变体口径), 供「丢稀有词」选择。"""
+    term = _token_term(token)
+    if term is None:
+        return 0
+    if term[0] == 'fts':
+        return conn.execute(
+            f'SELECT COUNT(DISTINCT f.doc_id) FROM blocks_fts f '
+            f'JOIN documents d ON d.id = f.doc_id '
+            f'WHERE blocks_fts MATCH ?{extra_where}',
+            [term[1]] + params).fetchone()[0]
+    cond, cparams = _fts_where('', [term[1]])
+    return conn.execute(
+        f'SELECT COUNT(DISTINCT f.doc_id) FROM blocks_fts f '
+        f'JOIN documents d ON d.id = f.doc_id '
+        f'WHERE {cond}{extra_where}',
+        cparams + params).fetchone()[0]
+
+
+def _lines_like_groups(collection: str, term: str, source_type: str = None,
+                       year_from=None, year_to=None) -> dict:
+    """原文子串通道: lines.text LIKE %term% → {doc_id: 命中行数}。
+
+    必须查 lines 原文 —— blocks_fts.text 是 jieba 切词后空格连接的词串,
+    跨词边界的子串在里面查不到。标签/排除过滤无块语义, 不适用
+    (调用方在 relaxation 记录里注明近似性)。
+    """
+    conn = get_conn(collection)
+    try:
+        extra_where, params = _search_filters(
+            source_type, None, None, None, year_from, year_to)
+        esc = (term.replace('\\', '\\\\').replace('%', r'\%')
+               .replace('_', r'\_'))
+        rows = conn.execute(
+            f'''SELECT l.doc_id, COUNT(*) AS n FROM lines l
+                JOIN documents d ON d.id = l.doc_id
+                WHERE l.text LIKE ? ESCAPE '\\'{extra_where}
+                GROUP BY l.doc_id ORDER BY n DESC''',
+            [f'%{esc}%'] + params).fetchall()
+        return {r['doc_id']: r['n'] for r in rows}
+    finally:
+        conn.close()
+
+
+def _deletion_variants(term: str, cap: int = 3) -> list[str]:
+    """1 字删除变体 (治 OCR 多字/衍字), 从前到后, 限 cap 个。"""
+    out = []
+    for i in range(len(term)):
+        v = term[:i] + term[i + 1:]
+        if len(v) >= 2 and v not in out:
+            out.append(v)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _relaxed_groups(collection: str, hits: dict, channel: str) -> list[dict]:
+    """lines-LIKE 命中 → 分组结构 (不可块级展开, hit_count=命中行数)。"""
+    if not hits:
+        return []
+    conn = get_conn(collection)
+    try:
+        ph = ','.join('?' * len(hits))
+        meta = {r['id']: r for r in conn.execute(
+            f'SELECT id, filename, title, cite_key FROM documents '
+            f'WHERE id IN ({ph})', list(hits))}
+        groups = []
+        for did, n in hits.items():
+            m = meta.get(did)
+            if m is None:
+                continue
+            groups.append({'doc_id': did, 'filename': m['filename'],
+                           'title': m['title'], 'cite_key': m['cite_key'],
+                           'hit_count': n, 'best_rank': 0,
+                           'channels': [channel], 'expandable': False})
+        groups.sort(key=lambda g: -g['hit_count'])
+        return groups
+    finally:
+        conn.close()
+
+
+def search_grouped(query: str, collection: str,
+                   source_type: str = None, limit: int = 2000,
+                   label: str = None, exclude: str = None,
+                   year_from: int = None, year_to: int = None,
+                   relax: bool = True) -> dict:
+    """双通道分组检索 + 零命中降级链 (召回契约步 4)。
+
+    零命中时按序尝试 (每次尝试都记入 relaxation):
+      ① drop_rare_token: 丢掉文档频次最低的词后重试
+      ② substring: 最长词走 lines 原文 LIKE (跨词边界/切词不一致兜底)
+      ③ fuzzy: 最长词做 1 字删除变体走 lines 原文 LIKE (OCR 衍字)
+    降级结果的 groups 带 expandable=False (无块级定位)；
+    drop_rare 成功时带 effective_query 供块级展开复用。
+    """
+    res = _search_grouped_core(query, collection, source_type, limit,
+                               label, exclude, year_from, year_to)
+    if res['total_docs'] or not relax:
+        return res
+
+    attempts = []
+    tokens = _query_tokens(query)
+
+    # ① 丢稀有词
+    if len(tokens) >= 2:
+        conn = get_conn(collection)
+        try:
+            extra_where, filter_params = _search_filters(
+                source_type, None, label, exclude, year_from, year_to)
+            freqs = [(t, _token_doc_freq(conn, t, extra_where, filter_params))
+                     for t in tokens]
+        finally:
+            conn.close()
+        zero = [t for t, n in freqs if n == 0]
+        if zero:
+            removed = zero
+        else:
+            removed = [min(freqs, key=lambda x: x[1])[0]]
+        new_q = ' '.join(t for t in tokens if t not in removed)
+        if new_q:
+            r2 = _search_grouped_core(new_q, collection, source_type, limit,
+                                      label, exclude, year_from, year_to)
+            attempts.append({'step': 'drop_rare_token',
+                             'removed': '/'.join(removed),
+                             'added_docs': r2['total_docs']})
+            if r2['total_docs']:
+                r2['relaxation'] = res['relaxation'] + attempts
+                r2['effective_query'] = new_q
+                r2['relaxed'] = True
+                return r2
+
+    term = max(tokens, key=len) if tokens else ''
+
+    # ② 原文子串
+    if len(term) >= 2:
+        hits = _lines_like_groups(collection, term, source_type,
+                                  year_from, year_to)
+        attempts.append({'step': 'substring', 'token': term,
+                         'added_docs': len(hits)})
+        if hits:
+            groups = _relaxed_groups(collection, hits, 'substring')
+            cap = max(1, int(limit))
+            return {'groups': groups[:cap],
+                    'total_docs': len(groups),
+                    'total_blocks': sum(g['hit_count'] for g in groups),
+                    'doc_cooc_docs': 0,
+                    'truncated': len(groups) > cap,
+                    'relaxation': res['relaxation'] + attempts,
+                    'effective_query': term, 'relaxed': True}
+
+    # ③ 模糊: 1 字删除变体
+    if len(term) >= 3:
+        for var in _deletion_variants(term):
+            hits = _lines_like_groups(collection, var, source_type,
+                                      year_from, year_to)
+            attempts.append({'step': 'fuzzy', 'token': var,
+                             'added_docs': len(hits)})
+            if hits:
+                groups = _relaxed_groups(collection, hits, 'fuzzy')
+                cap = max(1, int(limit))
+                return {'groups': groups[:cap],
+                        'total_docs': len(groups),
+                        'total_blocks': sum(g['hit_count'] for g in groups),
+                        'doc_cooc_docs': 0,
+                        'truncated': len(groups) > cap,
+                        'relaxation': res['relaxation'] + attempts,
+                        'effective_query': var, 'relaxed': True}
+
+    res['relaxation'] = res['relaxation'] + attempts
+    return res
 
 
 def expansions_for(query: str, collection: str) -> dict:

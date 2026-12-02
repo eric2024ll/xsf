@@ -226,11 +226,30 @@ function renderGroups(data){
   if(data.relaxation&&data.relaxation.length){
     var rl=document.createElement('div');
     rl.style.cssText='font-size:0.8rem;color:#b58900;margin:4px 0 0;';
-    rl.textContent='注意：'+data.relaxation.map(function(x){
+    rl.textContent='注意：'+data.relaxation.filter(function(x){
+      return x.step==='variant_truncated'||x.step==='confusion_truncated';
+    }).map(function(x){
       var what=(x.step==='confusion_truncated')?'混淆变体':'繁简变体';
       return '「'+x.token+'」'+what+'过多，仅查 '+(x.kept||0)+'/'+(x.total||0)+' 种';
     }).join('；')+'——结果可能不全';
-    countEl.parentNode.insertBefore(rl, countEl.nextSibling);
+    if(data.relaxation.some(function(x){
+      return x.step==='variant_truncated'||x.step==='confusion_truncated';})){
+      countEl.parentNode.insertBefore(rl, countEl.nextSibling);
+    }
+  }
+  if(data.relaxed){
+    var steps=(data.relaxation||[]).filter(function(x){return x.added_docs>0;});
+    var desc=steps.map(function(x){
+      if(x.step==='drop_rare_token')return '删除「'+x.removed+'」';
+      if(x.step==='substring')return '原文子串「'+x.token+'」';
+      if(x.step==='fuzzy')return '近似「'+x.token+'」';
+      return x.step;
+    }).join(' / ');
+    var rn=document.createElement('div');
+    rn.style.cssText='font-size:0.82rem;color:#b58900;margin:6px 0 0;';
+    rn.textContent='未找到精确结果，已自动降级为：'+desc+'，命中 '+
+      data.total_docs+' 篇（近似结果，可能不精确）';
+    countEl.parentNode.insertBefore(rn, countEl.nextSibling);
   }
   if(data.expanded){
     var expParts=[];
@@ -276,8 +295,10 @@ function renderGroups(data){
   }
   groupData=data.groups.map(function(g){
     return {doc_id:g.doc_id,title:g.title||g.filename,cite_key:g.cite_key,
-            hit_count:g.hit_count,channels:g.channels||[],loaded:0};
+            hit_count:g.hit_count,channels:g.channels||[],
+            expandable:(g.expandable!==false),loaded:0};
   });
+  window.__effectiveQuery=data.effective_query||'';
   groupData.forEach(function(g,i){ container.appendChild(buildGroupEl(i)); });
 }
 
@@ -294,7 +315,7 @@ function buildGroupEl(i){
       '<span class="dg-toggle">▸</span>'+
       '<span class="dg-title" title="'+attrEsc(g.title)+'">'+escapeHtml(g.title||('文档 #'+g.doc_id))+'</span>'+
       (g.cite_key?'<span class="badge">['+escapeHtml(g.cite_key)+']</span>':'')+
-      '<span class="dg-count">'+((g.channels&&g.channels.indexOf('doc_cooc')>=0&&g.channels.indexOf('block_cooc')<0)?'跨块命中':(g.hit_count+' 块命中'))+'</span>'+
+      '<span class="dg-count">'+(g.expandable?((g.channels&&g.channels.indexOf('doc_cooc')>=0&&g.channels.indexOf('block_cooc')<0)?'跨块命中':(g.hit_count+' 块命中')):(g.hit_count+' 处原文'))+'</span>'+
     '</div>'+
     '<div class="doc-group-body" id="dgb'+i+'" style="display:none"><div id="dgl'+i+'"></div></div>';
   return div;
@@ -307,7 +328,14 @@ function toggleGroup(i,forceOpen){
   var open=forceOpen?true:(body.style.display==='none');
   body.style.display=open?'block':'none';
   arrow.textContent=open?'▾':'▸';
-  if(open&&g.loaded===0){ loadGroupBlocks(i); }
+  if(open&&g.loaded===0){
+    if(!g.expandable){
+      body.innerHTML='<div class="no-results" style="padding:8px 0;">近似命中（原文包含该词），无块级定位</div>';
+      g.loaded=-1;
+      return;
+    }
+    loadGroupBlocks(i);
+  }
 }
 
 async function loadGroupBlocks(i){
@@ -315,7 +343,7 @@ async function loadGroupBlocks(i){
   var btn=document.getElementById('dgm'+i);
   if(btn)btn.disabled=true;
   var base='/collections/'+encodeURIComponent(currentCollection)+'/';
-  var params=new URLSearchParams({q:currentQuery,doc_id:g.doc_id,limit:20,offset:g.loaded});
+  var params=new URLSearchParams({q:(window.__effectiveQuery||currentQuery),doc_id:g.doc_id,limit:20,offset:g.loaded});
   Object.entries(filterParams()).forEach(function(kv){params.append(kv[0],kv[1]);});
   try{
     var res=await fetch(base+'search?'+params);
