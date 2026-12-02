@@ -574,6 +574,32 @@ def cmd_clean_orphans(args):
           + (' (dry-run 未动数据)' if dry else ''))
 
 
+def cmd_reindex(args):
+    """重建检索索引 (召回契约步5, 2026-12-02)。
+
+    - 老库: blocks_fts 加 raw/translit 列 (init_db 触发迁移)
+    - 全库: 以 lines 为事实源重算 raw/translit (去 HTML) + 刷新 index_meta
+    导入/转移后若 raw 缺失, 跑一次即可; 幂等。
+    """
+    from .db import (init_db, rebuild_blocks_fts, _write_index_meta)
+
+    colls = ([args.collection] if getattr(args, 'collection', None)
+             else list_collections())
+    if not colls:
+        print('暂无书架')
+        return
+    for coll in colls:
+        _require_collection(coll)
+        init_db(coll)          # 老库迁移 (blocks_fts 加列)
+        conn = get_conn(coll)
+        try:
+            n = rebuild_blocks_fts(conn, clean=True)
+            _write_index_meta(conn)
+            print(f'{coll}: blocks_fts {n} 行, raw/translit 已重建')
+        finally:
+            conn.close()
+
+
 def cmd_gen(args):
     """LLM 生成: 卡片候选 (cards) / 知识地图 (wiki) / 实体库 (entities)."""
     from . import generate as G
@@ -703,6 +729,11 @@ def main():
         help='存量迁移: 书目数据删 urldate + 补入库日期 added (幂等)')
     p_fix.add_argument('-c', '--collection', help='限定书架 (缺省全部)')
 
+    p_ri = sub.add_parser(
+        'reindex',
+        help='重建检索索引 raw/translit (召回契约步5; 幂等)')
+    p_ri.add_argument('-c', '--collection', help='限定书架 (缺省全部)')
+
     p_co = sub.add_parser(
         'clean-orphans',
         help='清理孤儿数据 (doc_id 悬空/外键悬空/遗留 annotations 表), 先备份')
@@ -757,6 +788,7 @@ def main():
         'doctor': cmd_doctor, 'gen': cmd_gen, 'autofill': cmd_autofill,
         'fix-added': cmd_fix_added,
         'clean-orphans': cmd_clean_orphans,
+        'reindex': cmd_reindex,
     }
     fn = dispatch.get(args.command)
     if fn:

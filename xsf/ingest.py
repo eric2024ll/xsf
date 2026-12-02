@@ -8,7 +8,7 @@ import sqlite3
 import pymupdf
 import jieba
 from pathlib import Path
-from .db import get_conn
+from .db import get_conn, _strip_html
 from .config import get_collections_dir
 from .suspect import detect_suspect
 
@@ -229,9 +229,10 @@ def ingest_scanned_pdf(pdf_path: str | Path, collection: str,
 
                 conn.execute(
                     '''INSERT INTO blocks_fts
-                       (doc_id, page_num, block_num, text)
-                       VALUES (?, ?, ?, ?)''',
-                    (doc_id, page_num, block_num, _tokenize(text))
+                       (doc_id, page_num, block_num, text, raw)
+                       VALUES (?, ?, ?, ?, ?)''',
+                    (doc_id, page_num, block_num, _tokenize(text),
+                     _strip_html(text))
                 )
                 total_blocks += 1
 
@@ -306,9 +307,11 @@ def ingest_markdown(md_path: str | Path, collection: str,
         if block_texts:
             conn.execute(
                 '''INSERT INTO blocks_fts
-                   (doc_id, page_num, block_num, text)
-                   VALUES (?, ?, ?, ?)''',
-                (doc_id, 1, block_num, _tokenize('\n'.join(block_texts)))
+                   (doc_id, page_num, block_num, text, raw)
+                   VALUES (?, ?, ?, ?, ?)''',
+                (doc_id, 1, block_num,
+                 _tokenize('\n'.join(block_texts)),
+                 _strip_html('\n'.join(block_texts)))
             )
 
         _apply_detected_lang(conn, doc_id)
@@ -462,9 +465,10 @@ def _fallback_blocks_extract(page, conn, doc_id: int, page_num: int) -> int:
             'VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)',
             (doc_id, page_num, bn, text, bbox, 'text', w, h, suspect))
         conn.execute(
-            'INSERT INTO blocks_fts (doc_id, page_num, block_num, text) '
-            'VALUES (?, ?, ?, ?)',
-            (doc_id, page_num, bn, _tokenize(text)))
+            'INSERT INTO blocks_fts '
+            '(doc_id, page_num, block_num, text, raw) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (doc_id, page_num, bn, _tokenize(text), _strip_html(text)))
         n += 1
     return n
 
@@ -533,9 +537,10 @@ def _native_extract_pages(pdf_path: str | Path, conn, doc_id: int):
                         (doc_id, pno + 1, block_num, 1, para))
                     conn.execute(
                         '''INSERT INTO blocks_fts
-                           (doc_id, page_num, block_num, text)
-                           VALUES (?, ?, ?, ?)''',
-                        (doc_id, pno + 1, block_num, _tokenize(para)))
+                           (doc_id, page_num, block_num, text, raw)
+                           VALUES (?, ?, ?, ?, ?)''',
+                        (doc_id, pno + 1, block_num, _tokenize(para),
+                         _strip_html(para)))
                     total_lines += 1
                     total_blocks += 1
                 if block_num == 0:

@@ -31,7 +31,7 @@ from .config import (
     list_collections, get_db_path, validate_collection_name,
     feature_enabled, set_feature,
 )
-from .db import init_db, get_conn
+from .db import init_db, get_conn, _strip_html, backfill_blocks_raw
 from .read import (
     ensure_read_tables, save_annotation, annotation_row, search_annotations,
     vision_providers as read_vision_providers, ask as read_ask,
@@ -825,6 +825,20 @@ async def api_search(collection: str, q: str, limit: int = 20,
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
+def _index_version(collection: str):
+    """索引构建参数 (召回契约 §5); 无 index_meta 返回 None。"""
+    try:
+        conn = get_conn(collection)
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM index_meta"))
+        finally:
+            conn.close()
+        return (f"{rows.get('schema', '?')}/{rows.get('built_at', '?')}/"
+                f"{rows.get('jieba', '?')}")
+    except Exception:
+        return None
+
+
 @app.get("/collections/{collection}/search-grouped")
 async def api_search_grouped(collection: str, q: str,
                              source_type: str = None, limit: int = 2000,
@@ -875,6 +889,9 @@ async def api_search_grouped(collection: str, q: str,
                 "event_id": event_id,
                 "total_blocks": total_blocks, "total_docs": total_docs,
                 "doc_cooc_docs": res['doc_cooc_docs'],
+                "title_docs": res.get('title_docs', 0),
+                "transcript_docs": res.get('transcript_docs', 0),
+                "index_version": _index_version(collection),
                 "groups_truncated": res['truncated'],
                 "relaxation": res['relaxation'],
                 "relaxed": res.get('relaxed', False),
@@ -2806,6 +2823,7 @@ async def api_import_archive(collection: str, file: UploadFile = File(...),
             # 与转移同口径 (2026-11-22 数据包内容对齐)
             _ensure_transfer_schema(src, dst)
             imported = 0
+            imported_ids = []
             conflicts = []
             skipped = []
             entities_added = 0
@@ -2913,6 +2931,7 @@ async def api_import_archive(collection: str, file: UploadFile = File(...),
                         [doc.get(c) for c in cols],
                     )
                     new_id = cur.lastrowid
+                    imported_ids.append(new_id)
                     if staged:
                         pending_attach.append((new_id, staged))
 
@@ -2974,6 +2993,8 @@ async def api_import_archive(collection: str, file: UploadFile = File(...),
                     imported += 1
 
                 entities_added = _import_pkg_entities(src, dst)
+                if imported_ids:
+                    backfill_blocks_raw(dst, imported_ids)
                 dst.commit()
                 # 原件归一化落盘 (单布局): 暂存文件移入 files/<new_id>/
                 # 并回写 linked_pdf; 失败不回滚文档 (doctor 体检可见断链)
@@ -6010,14 +6031,15 @@ async def edit_line(
             )
             conn.execute(
                 """INSERT INTO blocks_fts(doc_id, page_num, block_num,
-                                          text, trans)
-                   VALUES (?, ?, ?, ?, ?)""",
+                                          text, trans, raw)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     line["doc_id"],
                     line["page_num"],
                     line["block_num"],
                     _tokenize(block_text),
                     block_trans or None,
+                    _strip_html(block_text),
                 ),
             )
             conn.commit()
@@ -6527,11 +6549,13 @@ async def edit_page(
                     )
                     conn.execute(
                         """INSERT INTO blocks_fts(doc_id, page_num, block_num,
-                                                  text, trans)
-                           VALUES (?, ?, ?, ?, ?)""",
+                                                  text, trans, raw, translit)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
                         (doc_id, page_num, bn,
                          _tokenize(str(b.get("text", "")).strip("\n")),
-                         (_cell(b, "trans") or None)),
+                         (_cell(b, "trans") or None),
+                         _strip_html(str(b.get("text", "")).strip("\n")),
+                         (_cell(b, "translit") or None)),
                     )
             else:
                 # 块粒度: \n\n 分块, 每块一条 line 记录 — 2026-09-06 批次2
@@ -6546,9 +6570,10 @@ async def edit_page(
                         (doc_id, page_num, bn, 1, carry_label, bt),
                     )
                 conn.execute(
-                    """INSERT INTO blocks_fts(doc_id, page_num, block_num, text)
-                       VALUES (?, ?, ?, ?)""",
-                    (doc_id, page_num, bn, _tokenize(bt)),
+                    """INSERT INTO blocks_fts(doc_id, page_num, block_num,
+                                              text, raw)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (doc_id, page_num, bn, _tokenize(bt), _strip_html(bt)),
                 )
 
             conn.commit()

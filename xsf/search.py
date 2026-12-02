@@ -251,10 +251,14 @@ def _fts_where(match_expr: str, like_groups: list[list[str]],
         for variants in like_groups:
             esc = [t.replace('\\', '\\\\').replace('%', r'\%')
                    .replace('_', r'\_') for t in variants]
+            # 2026-12-02 步5: LIKE 覆盖 text/trans/raw/translit
+            # (2 字词走原文 raw; 拉丁查询走 translit)
             groups.append('(' + ' OR '.join(
                 f"({alias}.text LIKE ? ESCAPE '\\' OR "
-                f"{alias}.trans LIKE ? ESCAPE '\\')" for _ in esc) + ')')
-            params.extend(v for e in esc for v in (f'%{e}%', f'%{e}%'))
+                f"{alias}.trans LIKE ? ESCAPE '\\' OR "
+                f"{alias}.raw LIKE ? ESCAPE '\\' OR "
+                f"{alias}.translit LIKE ? ESCAPE '\\')" for _ in esc) + ')')
+            params.extend(f'%{e}%' for e in esc for _ in range(4))
         conds.append(' AND '.join(groups))
     return ' AND '.join(conds), params
 
@@ -448,8 +452,8 @@ def _search_grouped_core(query: str, collection: str,
         match_expr, like_terms, relaxation = _fts_plan_ex(
             query, _entity_expansions(conn, query))
         empty = {'groups': [], 'total_docs': 0, 'total_blocks': 0,
-                 'doc_cooc_docs': 0, 'truncated': False,
-                 'relaxation': relaxation}
+                 'doc_cooc_docs': 0, 'title_docs': 0, 'transcript_docs': 0,
+                 'truncated': False, 'relaxation': relaxation}
         if not match_expr and not like_terms:
             return empty
 
@@ -496,8 +500,32 @@ def _search_grouped_core(query: str, collection: str,
                     break
         doc_intersect = doc_intersect or set()
 
-        # ③ 并集 + 通道标注
-        all_ids = set(block_docs) | doc_intersect
+        # ③ 题名 / 转录通道 (2026-12-02 步5): 整句 LIKE, 书目/转录量级小不走 FTS
+        probe = ''.join(_query_tokens(query)) or query.strip()
+        title_docs, transcript_docs = set(), set()
+        if len(probe) >= 2:
+            esc = (probe.replace('\\', '\\\\').replace('%', r'\%')
+                   .replace('_', r'\_'))
+            like = f'%{esc}%'
+            try:
+                for r in conn.execute(
+                        "SELECT id FROM documents WHERE title LIKE ? "
+                        "ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
+                        "OR cite_key LIKE ? ESCAPE '\\'",
+                        [like, like, like]):
+                    title_docs.add(r[0])
+            except sqlite3.OperationalError:
+                pass
+            try:
+                for r in conn.execute(
+                        "SELECT DISTINCT doc_id FROM manual_transcripts "
+                        "WHERE text LIKE ? ESCAPE '\\'", [like]):
+                    transcript_docs.add(r[0])
+            except sqlite3.OperationalError:
+                pass
+
+        # ④ 并集 + 通道标注
+        all_ids = set(block_docs) | doc_intersect | title_docs | transcript_docs
         if not all_ids:
             return empty
         ph = ','.join('?' * len(all_ids))
@@ -512,20 +540,32 @@ def _search_grouped_core(query: str, collection: str,
             if did in block_docs:
                 g = dict(block_docs[did])
                 g['channels'] = ['block_cooc']
-            else:
+            elif did in doc_intersect:
                 g = {'doc_id': did, 'filename': m['filename'],
                      'title': m['title'], 'cite_key': m['cite_key'],
                      'hit_count': 0, 'best_rank': 0,
                      'channels': ['doc_cooc']}
+            elif did in title_docs:
+                g = {'doc_id': did, 'filename': m['filename'],
+                     'title': m['title'], 'cite_key': m['cite_key'],
+                     'hit_count': 0, 'best_rank': 0,
+                     'channels': ['title'], 'expandable': False}
+            else:   # transcript
+                g = {'doc_id': did, 'filename': m['filename'],
+                     'title': m['title'], 'cite_key': m['cite_key'],
+                     'hit_count': 0, 'best_rank': 0,
+                     'channels': ['transcript'], 'expandable': False}
             groups.append(g)
+        order = {'block_cooc': 0, 'doc_cooc': 1, 'title': 2, 'transcript': 3}
         groups.sort(key=lambda g: (
-            0 if 'block_cooc' in g['channels'] else 1,
-            -g['hit_count'], g['best_rank']))
+            order.get(g['channels'][0], 9), -g['hit_count'], g['best_rank']))
         return {'groups': groups[:max(1, int(limit))],
                 'total_docs': len(groups),
                 'total_blocks': total_blocks,
                 'doc_cooc_docs': sum(
-                    1 for g in groups if 'block_cooc' not in g['channels']),
+                    1 for g in groups if g['channels'] == ['doc_cooc']),
+                'title_docs': len(title_docs),
+                'transcript_docs': len(transcript_docs),
                 'truncated': len(groups) > max(1, int(limit)),
                 'relaxation': relaxation}
     finally:

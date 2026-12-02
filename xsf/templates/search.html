@@ -221,6 +221,10 @@ function renderGroups(data){
   }
   var truncNote=data.groups_truncated?'（共 '+data.total_docs+' 篇，仅列前 '+data.groups.length+' 篇）':'';
   var cocNote=(data.doc_cooc_docs>0)?'（其中 '+data.doc_cooc_docs+' 篇为跨块命中）':'';
+  var extra=[];
+  if(data.title_docs)extra.push('书名 '+data.title_docs);
+  if(data.transcript_docs)extra.push('转录 '+data.transcript_docs);
+  if(extra.length)cocNote+='（'+extra.join(' · ')+'）';
   countEl.innerHTML='共命中 '+data.total_blocks+' 块 · '+data.total_docs+' 篇文献'+
     cocNote+' '+truncNote+'<span class="engine-badge fts5">FTS5</span>';
   if(data.relaxation&&data.relaxation.length){
@@ -306,6 +310,15 @@ function openEntity(id){
   window.location='/collections/'+encodeURIComponent(currentCollection)+'/entities/view?id='+id;
 }
 
+function _chLabel(g){
+  var ch=(g.channels||[])[0]||'';
+  if(ch==='title')return '书名命中';
+  if(ch==='transcript')return '转录命中';
+  if(g.expandable===false)return (g.hit_count||0)+' 处原文';
+  if(ch==='doc_cooc')return '跨块命中';
+  return (g.hit_count||0)+' 块命中';
+}
+
 function buildGroupEl(i){
   var g=groupData[i];
   var div=document.createElement('div');
@@ -315,7 +328,7 @@ function buildGroupEl(i){
       '<span class="dg-toggle">▸</span>'+
       '<span class="dg-title" title="'+attrEsc(g.title)+'">'+escapeHtml(g.title||('文档 #'+g.doc_id))+'</span>'+
       (g.cite_key?'<span class="badge">['+escapeHtml(g.cite_key)+']</span>':'')+
-      '<span class="dg-count">'+(g.expandable?((g.channels&&g.channels.indexOf('doc_cooc')>=0&&g.channels.indexOf('block_cooc')<0)?'跨块命中':(g.hit_count+' 块命中')):(g.hit_count+' 处原文'))+'</span>'+
+      '<span class="dg-count">'+_chLabel(g)+'</span>'+
     '</div>'+
     '<div class="doc-group-body" id="dgb'+i+'" style="display:none"><div id="dgl'+i+'"></div></div>';
   return div;
@@ -330,7 +343,11 @@ function toggleGroup(i,forceOpen){
   arrow.textContent=open?'▾':'▸';
   if(open&&g.loaded===0){
     if(!g.expandable){
-      body.innerHTML='<div class="no-results" style="padding:8px 0;">近似命中（原文包含该词），无块级定位</div>';
+      var _ch=(g.channels||[])[0];
+      var _why=_ch==='title'?'书名/作者命中，无块级定位':
+               (_ch==='transcript'?'转录命中，无块级定位':
+                '近似命中（原文包含该词），无块级定位');
+      body.innerHTML='<div class="no-results" style="padding:8px 0;">'+_why+'</div>';
       g.loaded=-1;
       return;
     }

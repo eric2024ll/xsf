@@ -60,8 +60,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
     doc_id UNINDEXED,
     page_num UNINDEXED,
     block_num UNINDEXED,
-    text,
-    trans,
+    text,        -- jieba 切词串 (词面检索)
+    trans,       -- 译文
+    raw,         -- 原文 (去 HTML 标签; 短语检索, 2026-12-02 召回契约步5)
+    translit,    -- 拉丁转写 (满文/蒙文等)
     tokenize='trigram'
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
@@ -591,6 +593,148 @@ def _migrate(conn):
     except Exception:
         pass   # 旧库无实体表 → 跳过
 
+
+    # ── 索引重建 (召回契约步5, 2026-12-02): blocks_fts 加 raw/translit ──
+    try:
+        _migrate_blocks_fts(conn)
+        _write_index_meta(conn)
+    except Exception:
+        pass   # 迁移失败不阻断建库; 下次 init_db 重试
+
+
+# ── 索引重建 (召回契约步5, 2026-12-02) ─────────────────
+
+_HTML_TAG_RE = None
+
+
+def _strip_html(s: str) -> str:
+    """去索引原文里的 HTML 标签 (<u> 等, anydoc 表格产物)。"""
+    global _HTML_TAG_RE
+    if not s:
+        return s
+    if _HTML_TAG_RE is None:
+        import re as _re
+        _HTML_TAG_RE = _re.compile(r'<[a-zA-Z/][^<>]{0,200}>')
+    return _HTML_TAG_RE.sub('', s)
+
+
+def rebuild_blocks_fts(conn, clean: bool = True):
+    """整表重建 blocks_fts (raw/translit 从 lines 重算), 2026-12-02。
+
+    FTS5 逐行 UPDATE 极慢 → 建新表批量插入后替换。
+    clean=True 时去索引原文的 HTML 标签 (reindex 用)。
+    幂等: 可反复运行; 索引内容以 lines 为事实源。
+    """
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(blocks_fts)")]
+    except sqlite3.OperationalError:
+        return 0
+    if not cols:
+        return 0
+    conn.execute("""CREATE VIRTUAL TABLE blocks_fts_new USING fts5(
+        doc_id UNINDEXED, page_num UNINDEXED, block_num UNINDEXED,
+        text, trans, raw, translit, tokenize='trigram')""")
+    cur = conn.execute("""
+        SELECT f.doc_id, f.page_num, f.block_num, f.text, f.trans,
+               (SELECT GROUP_CONCAT(x, ' ') FROM (
+                   SELECT l2.text AS x FROM lines l2
+                   WHERE l2.doc_id = f.doc_id AND l2.page_num = f.page_num
+                     AND l2.block_num = f.block_num
+                   ORDER BY l2.line_num)) AS raw,
+               (SELECT MAX(l3.translit) FROM lines l3
+                WHERE l3.doc_id = f.doc_id AND l3.page_num = f.page_num
+                  AND l3.block_num = f.block_num) AS translit
+        FROM blocks_fts f""")
+    n = 0
+    batch = []
+    for r in cur:
+        raw = r[5]
+        if clean and raw:
+            raw = _strip_html(raw)
+        batch.append((r[0], r[1], r[2], r[3], r[4], raw, r[6]))
+        if len(batch) >= 5000:
+            conn.executemany(
+                "INSERT INTO blocks_fts_new "
+                "(doc_id,page_num,block_num,text,trans,raw,translit) "
+                "VALUES (?,?,?,?,?,?,?)", batch)
+            n += len(batch)
+            batch = []
+    if batch:
+        conn.executemany(
+            "INSERT INTO blocks_fts_new "
+            "(doc_id,page_num,block_num,text,trans,raw,translit) "
+            "VALUES (?,?,?,?,?,?,?)", batch)
+        n += len(batch)
+    conn.execute("DROP TABLE blocks_fts")
+    conn.execute("ALTER TABLE blocks_fts_new RENAME TO blocks_fts")
+    conn.commit()
+    return n
+
+
+def _migrate_blocks_fts(conn):
+    """blocks_fts 加 raw/translit 列 (召回契约步5)。
+
+    FTS5 不支持 ADD COLUMN → 整表重建。幂等: raw 列已存在即跳过。
+    """
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(blocks_fts)")]
+    except sqlite3.OperationalError:
+        return
+    if not cols or 'raw' in cols:
+        return
+    rebuild_blocks_fts(conn, clean=True)
+
+
+def backfill_blocks_raw(conn, doc_ids=None, clean: bool = False):
+    """给 blocks_fts 补 raw/translit (导入/转移后的旧数据, 2026-12-02)。
+
+    raw 取 lines 原文; clean=True 时去 HTML 标签 (reindex 用)。
+    doc_ids 给定则只补这些, 否则全库; 以 lines 为事实源覆盖 raw/translit。
+    """
+    where = " WHERE (f.raw IS NULL OR f.raw = '')"
+    params = []
+    if doc_ids:
+        ph = ','.join('?' * len(doc_ids))
+        where += f' AND f.doc_id IN ({ph})'
+        params = list(doc_ids)
+    rows = conn.execute("""
+        SELECT f.doc_id, f.page_num, f.block_num,
+               (SELECT GROUP_CONCAT(x, ' ') FROM (
+                   SELECT l2.text AS x FROM lines l2
+                   WHERE l2.doc_id = f.doc_id AND l2.page_num = f.page_num
+                     AND l2.block_num = f.block_num
+                   ORDER BY l2.line_num)) AS raw,
+               (SELECT MAX(l3.translit) FROM lines l3
+                WHERE l3.doc_id = f.doc_id AND l3.page_num = f.page_num
+                  AND l3.block_num = f.block_num) AS translit
+        FROM blocks_fts f""" + where, params).fetchall()
+    upd = [(_strip_html(r[3]) if clean and r[3] else r[3], r[4],
+            r[0], r[1], r[2]) for r in rows
+           if r[3] is not None or r[4] is not None]
+    if upd:
+        conn.executemany(
+            "UPDATE blocks_fts SET raw = ?, translit = ? "
+            "WHERE doc_id = ? AND page_num = ? AND block_num = ?", upd)
+    conn.commit()
+
+
+def _write_index_meta(conn):
+    """记录索引构建参数 (召回契约 §5 index_version 的事实源)。"""
+    import time as _time
+    conn.execute("""CREATE TABLE IF NOT EXISTS index_meta (
+        key TEXT PRIMARY KEY, value TEXT)""")
+    try:
+        import jieba
+        jieba_ver = getattr(jieba, '__version__', 'unknown')
+    except Exception:
+        jieba_ver = 'unknown'
+    for k, v in (('schema', '4'),
+                 ('built_at', _time.strftime('%Y-%m-%d %H:%M:%S')),
+                 ('jieba', str(jieba_ver))):
+        conn.execute(
+            "INSERT INTO index_meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, v))
+    conn.commit()
 
 def _card_flat_text(kind: str, content_json: str) -> str:
     """卡片内容扁平化为可检索文本 (只取人读字段, 不含 JSON 键名).
