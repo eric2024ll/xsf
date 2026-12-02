@@ -105,7 +105,7 @@ def _toc_hits(conn, query: str, limit: int = 50) -> dict:
     q = (query or '').strip()
     if len(q) < 2:
         return {}
-    tokens = _query_tokens(q) or [q]
+    tokens = [t for t in (_query_tokens(q) or [q]) if len(t) >= 2]
     long_tokens = [t for t in tokens if len(t) >= 3]
     short_tokens = [t for t in tokens if len(t) < 3]
     ids = []
@@ -131,13 +131,15 @@ def _toc_hits(conn, query: str, limit: int = 50) -> dict:
         except sqlite3.OperationalError:
             return {}
     # 语义路 (P2, 2026-12-02): 有向量时按 cosine 补节点, 与词面路并集
+    sem = []
     try:
         from .toc_embed import semantic_node_ids
-        sem = semantic_node_ids(conn, q, topk=20)
-        if sem:
-            ids = list(dict.fromkeys(list(ids) + sem))[:limit * 2]
+        sem = semantic_node_ids(conn, q, topk=10) or []
     except Exception:
-        pass
+        sem = []
+    sem_set = set(sem)
+    if sem:
+        ids = list(dict.fromkeys(list(ids) + sem))[:limit * 2]
     if not ids:
         return {}
     ph = ','.join('?' * len(ids))
@@ -148,7 +150,9 @@ def _toc_hits(conn, query: str, limit: int = 50) -> dict:
             ORDER BY depth, start_page""", ids).fetchall()
     out = {}
     for r in rows:
-        out.setdefault(r['doc_id'], []).append(dict(r))
+        node = dict(r)
+        node['via'] = 'sem' if r['id'] in sem_set else 'lex'
+        out.setdefault(r['doc_id'], []).append(node)
     return out
 
 
@@ -659,6 +663,9 @@ def _search_grouped_core(query: str, collection: str,
                 if did in toc_hits:
                     g['section_hits'] = section_hits.get(did, 0)
                     g['deep_picked'] = did in deep_docs
+                    g['toc_via'] = ('lex' if any(
+                        n.get('via') == 'lex' for n in toc_hits[did])
+                        else 'sem')
                     g['section_path'] = toc_hits[did][0]['path']
                     g['section_page'] = toc_hits[did][0]['start_page']
                     g['section_kind'] = toc_hits[did][0]['page_kind']
@@ -672,6 +679,9 @@ def _search_grouped_core(query: str, collection: str,
                      'section_page': n0['start_page'],
                      'section_kind': n0['page_kind'],
                      'section_count': len(toc_hits[did]),
+                     'toc_via': ('lex' if any(
+                         n.get('via') == 'lex' for n in toc_hits[did])
+                         else 'sem'),
                      'deep_picked': did in deep_docs}
             elif did in doc_intersect:
                 g = {'doc_id': did, 'filename': m['filename'],
@@ -699,7 +709,8 @@ def _search_grouped_core(query: str, collection: str,
                 hc = g.get('hit_count') or 0
                 sh = g.get('section_hits') or 0
                 ratio = sh / hc if hc else 0
-                structural = ('toc' in g['channels']
+                structural = (('toc' in g['channels']
+                               and g.get('toc_via') == 'lex')
                               or (hc and ratio >= 0.5))
                 return (0 if structural else 1,
                         order.get(g['channels'][0], 9),
