@@ -1741,6 +1741,8 @@ async def api_link_pdf(collection: str, doc_id: int,
                     content={"error": f"文献 id={doc_id} 不存在"},
                 )
             conn.commit()
+            from .toc_service import schedule_doc
+            schedule_doc(collection, doc_id)
         finally:
             conn.close()
 
@@ -2404,7 +2406,8 @@ def _extract_subset_db(base_db: str, ids, pkg_type: str = "doc") -> str:
 
             for t in ('page_regions', 'ocr_page_state', 'ocr_candidates',
                       'manual_transcripts', 'annotations', 'read_annotations',
-                      'read_chat', 'doc_cards', 'card_candidates'):
+                      'read_chat', 'doc_cards', 'card_candidates',
+                      'doc_toc_nodes'):
                 if _src_has(t):
                     dst.execute(
                         f'INSERT INTO "{t}" SELECT * FROM src."{t}" '
@@ -3045,6 +3048,11 @@ async def api_import_archive(collection: str, file: UploadFile = File(...),
                 entities_added = _import_pkg_entities(src, dst)
                 if imported_ids:
                     backfill_blocks_raw(dst, imported_ids)
+                    if not _table_exists(src, 'doc_toc_nodes'):
+                        # 旧包无目录树: 后台按卡/书签重建 + 补向量
+                        from .toc_service import schedule_doc
+                        for did in imported_ids:
+                            schedule_doc(collection, did)
                 dst.commit()
                 # 原件归一化落盘 (单布局): 暂存文件移入 files/<new_id>/
                 # 并回写 linked_pdf; 失败不回滚文档 (doctor 体检可见断链)
@@ -3456,6 +3464,20 @@ async def api_import_shelf_run(stage_id: str, request: Request):
                                 f"INSERT INTO revision_log ({','.join(rcols)}) "
                                 f"VALUES ({','.join('?' * len(rcols))})",
                                 [r.get(c) for c in rcols])
+                    # 卡片 + 目录树随文献并入 (2026-12-02)
+                    if _table_exists(src, 'doc_cards') and _table_exists(dst, 'doc_cards'):
+                        ccols = [c for c in _transfer_cols(src, 'doc_cards')
+                                 if c != 'id']
+                        for r in src.execute(
+                                'SELECT * FROM doc_cards WHERE doc_id = ?',
+                                (old_id,)).fetchall():
+                            r = dict(r)
+                            r['doc_id'] = new_id
+                            dst.execute(
+                                f"INSERT INTO doc_cards ({','.join(ccols)}) "
+                                f"VALUES ({','.join('?' * len(ccols))})",
+                                [r.get(c) for c in ccols])
+                    _copy_doc_nodes(src, dst, old_id, new_id)
                     # 原件: 包内 files/<旧id>/ → 归一化落盘 files/<新id>/
                     fdir = Path(tmp_dir) / 'files' / str(old_id)
                     if fdir.is_dir():
@@ -3546,6 +3568,49 @@ def _ensure_transfer_schema(src, dst):
             x REAL, y REAL, text TEXT,
             created_at TEXT DEFAULT (datetime('now')))""")
     dst.commit()
+
+
+def _copy_doc_nodes(src, dst, old_id, new_id) -> int:
+    """搬单篇目录树节点 (含 embedding), 重映射 doc_id / parent_id。
+
+    transfer / import 共用; 目标 FTS 由 rebuild_toc_fts 重建。
+    """
+    if not (_table_exists(src, 'doc_toc_nodes')
+            and _table_exists(dst, 'doc_toc_nodes')):
+        return 0
+    cols = [c for c in _transfer_cols(src, 'doc_toc_nodes')
+            if c != 'id' and c in set(_transfer_cols(dst, 'doc_toc_nodes'))]
+    if not cols:
+        return 0
+    rows = src.execute(
+        "SELECT * FROM doc_toc_nodes WHERE doc_id = ? ORDER BY seq",
+        (old_id,)).fetchall()
+    if not rows:
+        return 0
+    ph = ','.join('?' * len(cols))
+    id_map = {}
+    for r in rows:
+        vals = []
+        for c in cols:
+            v = r[c]
+            if c == 'doc_id':
+                v = new_id
+            elif c == 'parent_id':
+                v = None          # 第二遍回填
+            vals.append(v)
+        cur = dst.execute(
+            f'INSERT INTO doc_toc_nodes ({",".join(cols)}) VALUES ({ph})',
+            vals)
+        id_map[r['id']] = cur.lastrowid
+    for r in rows:
+        pid = r['parent_id']
+        if pid and pid in id_map:
+            dst.execute(
+                "UPDATE doc_toc_nodes SET parent_id = ? WHERE id = ?",
+                (id_map[pid], id_map[r['id']]))
+    from .toc import rebuild_toc_fts
+    rebuild_toc_fts(dst, new_id)
+    return len(rows)
 
 
 def _copy_doc_rows(src, dst, old_id, new_id, skip=()):
@@ -3640,6 +3705,9 @@ def _copy_doc_rows(src, dst, old_id, new_id, skip=()):
             vals.append(v)
         dst.execute(
             f'INSERT INTO cards_fts ({",".join(fcols)}) VALUES ({fph})', vals)
+
+    # 目录树 (PageIndex P1, 2026-12-02): 随文献转移/导入, 含向量
+    _copy_doc_nodes(src, dst, old_id, new_id)
 
 
 def _copy_doc_entities(src, dst, old_id) -> int:
@@ -3757,6 +3825,7 @@ def _delete_doc_full(conn, collection: str, doc_id: int):
         _del(t, 'doc_id = ?', (doc_id,))
     _del('blocks_fts', 'doc_id = ?', (doc_id,))
     _del('cards_fts', 'doc_id = ?', (doc_id,))
+    _del('doc_toc_nodes', 'doc_id = ?', (doc_id,))   # 外键级联兜底也已覆盖
     conn.execute('DELETE FROM documents WHERE id = ?', (doc_id,))
     orig_dir = get_collections_dir() / collection / 'files' / str(doc_id)
     if orig_dir.is_dir():
