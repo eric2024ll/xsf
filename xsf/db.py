@@ -347,6 +347,8 @@ def _migrate(conn):
             status TEXT DEFAULT 'reviewed',
             seq INTEGER DEFAULT 0,
             summary TEXT,
+            embedding BLOB,
+            embed_model TEXT,
             UNIQUE(doc_id, source, seq)
         )
     """)
@@ -642,6 +644,20 @@ def _migrate(conn):
         _write_index_meta(conn)
     except Exception:
         pass   # 迁移失败不阻断建库; 下次 init_db 重试
+
+    # ── 目录树向量列 (PageIndex P2, 2026-12-02) ──
+    for col, decl in (('embedding', 'BLOB'), ('embed_model', 'TEXT')):
+        try:
+            cols = [r[1] for r in conn.execute(
+                "PRAGMA table_info(doc_toc_nodes)")]
+        except sqlite3.OperationalError:
+            break
+        if cols and col not in cols:
+            try:
+                conn.execute(
+                    f"ALTER TABLE doc_toc_nodes ADD COLUMN {col} {decl}")
+            except sqlite3.OperationalError:
+                pass
 
 
 # ── 索引重建 (召回契约步5, 2026-12-02) ─────────────────

@@ -417,8 +417,17 @@ async def api_save_ocr_provider(name: str = Form(...), url: str = Form(''),
 async def api_test_ocr_provider(id: str = Form(...)):
     """连接测试: 按端点类型轻量探活, 不跑大推理。
     llm_chat 型 (P2c) 走翻译 LLM 探活 (chat ping)。"""
-    from .config import get_ocr_provider_cfg
+    from .config import get_ocr_provider_cfg, get_embed_providers
     from .ocr.vl_api import VLApiAdapter
+    emb = next((p for p in get_embed_providers() if p['id'] == id), None)
+    if emb is not None:
+        try:
+            from .embed import embed_texts
+            vecs = embed_texts(['ping'], cfg=emb)
+            return {"ok": True,
+                    "detail": f"向量连通 (dim={len(vecs[0])})"}
+        except Exception as ex:
+            return {"ok": False, "detail": f"向量探活失败: {ex}"}
     try:
         cfg = get_ocr_provider_cfg(id)
     except RuntimeError as e:

@@ -632,6 +632,41 @@ def cmd_toc_index(args):
             conn.close()
 
 
+def cmd_toc_embed(args):
+    """给目录树节点生成向量 (PageIndex 思路 P2, 2026-12-02)。
+
+    节点文本 = label + 祖先路径; 存 doc_toc_nodes.embedding (float32)。
+    需要 embed_api provider (OpenAI 兼容 /embeddings); 未配置时回退 llm_chat。
+    幂等: 默认只补 embedding IS NULL 的节点; --rebuild 全部重算。
+    """
+    from .db import init_db
+    from .toc_embed import embed_pending, vector_stats
+
+    colls = ([args.collection] if getattr(args, 'collection', None)
+             else list_collections())
+    if not colls:
+        print('暂无书架')
+        return
+    for coll in colls:
+        _require_collection(coll)
+        init_db(coll)
+        conn = get_conn(coll)
+        try:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM doc_toc_nodes").fetchone()[0]
+            if not n:
+                print(f'{coll}: 无目录树, 先跑 xsf toc-index')
+                continue
+            st = embed_pending(conn, limit=args.limit,
+                               rebuild=args.rebuild, logger=print)
+            vs = vector_stats(conn)
+            print(f"{coll}: {st['model']} · 本次 {st['done']} / "
+                  f"待嵌 {st['total']} · 失败 {st['failed']} · "
+                  f"覆盖 {vs['embedded']}/{vs['nodes']}")
+        finally:
+            conn.close()
+
+
 def cmd_gen(args):
     """LLM 生成: 卡片候选 (cards) / 知识地图 (wiki) / 实体库 (entities)."""
     from . import generate as G
@@ -768,6 +803,13 @@ def main():
     p_ti.add_argument('--no-bookmarks', action='store_true',
                       help='只导目录卡, 不读 PDF 书签')
 
+    p_te = sub.add_parser(
+        'toc-embed',
+        help='目录树节点向量 (embed_api; 幂等, 只补缺失)')
+    p_te.add_argument('-c', '--collection', help='限定书架 (缺省全部)')
+    p_te.add_argument('--limit', type=int, help='最多处理多少节点 (试跑)')
+    p_te.add_argument('--rebuild', action='store_true', help='全部重算')
+
     p_ri = sub.add_parser(
         'reindex',
         help='重建检索索引 raw/translit (召回契约步5; 幂等)')
@@ -829,6 +871,7 @@ def main():
         'clean-orphans': cmd_clean_orphans,
         'reindex': cmd_reindex,
         'toc-index': cmd_toc_index,
+        'toc-embed': cmd_toc_embed,
     }
     fn = dispatch.get(args.command)
     if fn:

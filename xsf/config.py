@@ -325,10 +325,11 @@ def save_ocr_provider(name: str, url: str = None, pid: str = None,
       'paddle_http'  (本地/自建 PaddleOCR-VL HTTP, 需 base_url)
       'aistudio_job' (aistudio 云端, api_key=token)
       'openai_chat'  (OpenAI 兼容视觉端点, 需 base_url; Ollama/vLLM/LM Studio)
-    ptype (P2c, 2026-10-17):
+    ptype (P2c, 2026-10-17 / embedding 2026-12-02):
       'vl_api'   视觉 OCR provider (default 解析链走 cfg['default'])
       'llm_chat' 纯文本 LLM provider (翻译/autofill; endpoint 强制 openai_chat,
                  default 走独立键 cfg['default_llm'])
+      'embed_api' 向量模型 provider (OpenAI 兼容 /embeddings, 目录树语义路)
     api_key 传 None/空 且为编辑 → 保留旧值。
     prompt: openai_chat 专属自定义转录 prompt (可空=用内置默认; 其他 endpoint 忽略)。
     返回写入后的完整 provider dict。
@@ -339,10 +340,11 @@ def save_ocr_provider(name: str, url: str = None, pid: str = None,
     url = (url or '').strip()
     ep = (endpoint or 'paddle_http').strip() or 'paddle_http'
     ptype = (ptype or 'vl_api').strip() or 'vl_api'
-    if ptype not in ('vl_api', 'llm_chat'):
-        raise ValueError(f'未知 provider 类型: {ptype} (可选: vl_api/llm_chat)')
-    if ptype == 'llm_chat':
-        ep = 'openai_chat'  # 纯文本 LLM 同协议, 强制
+    if ptype not in ('vl_api', 'llm_chat', 'embed_api'):
+        raise ValueError(
+            f'未知 provider 类型: {ptype} (可选: vl_api/llm_chat/embed_api)')
+    if ptype in ('llm_chat', 'embed_api'):
+        ep = 'openai_chat'  # 同协议 (/chat/completions 或 /embeddings), 强制
     if ep not in ENDPOINTS:
         raise ValueError(f'未知 endpoint: {ep} (可选: {", ".join(ENDPOINTS)})')
     if not name:
@@ -398,9 +400,12 @@ def save_ocr_provider(name: str, url: str = None, pid: str = None,
     if ptype == 'vl_api':
         if not cfg.get('default'):
             cfg['default'] = pid
-    else:
+    elif ptype == 'llm_chat':
         if not cfg.get('default_llm'):
             cfg['default_llm'] = pid
+    else:
+        if not cfg.get('default_embed'):
+            cfg['default_embed'] = pid
     cfg['updated_at'] = datetime.now().isoformat(timespec='seconds')
     _write_ocr_config(cfg)
     return result
@@ -442,6 +447,32 @@ def set_default_ocr_provider(pid: str, scope: str = 'ocr') -> None:
 def get_llm_providers() -> list[dict]:
     """type=='llm_chat' 的 provider 列表 (深拷贝)。"""
     return [p for p in get_ocr_providers() if p.get('type') == 'llm_chat']
+
+
+def get_embed_providers() -> list[dict]:
+    """type=='embed_api' 的 provider 列表 (深拷贝)。"""
+    return [p for p in get_ocr_providers() if p.get('type') == 'embed_api']
+
+
+def get_embed_provider_cfg(provider_id: str = None) -> dict:
+    """解析 embedding provider; 未配 embed_api 时回退 llm_chat (同 base/key)。
+
+    2026-12-02: 目录树语义路。qwen3.7-text-embedding-flash 等 OpenAI 兼容
+    模型只需 base_url + key + model, 与 llm_chat 配置同构。
+    """
+    provs = get_embed_providers()
+    if provider_id:
+        for p in provs:
+            if p.get('id') == provider_id:
+                return p
+    if provs:
+        return provs[0]
+    llms = get_llm_providers()
+    if llms:
+        return llms[0]
+    raise RuntimeError(
+        '未配置 embedding provider。请在 OCR 设置添加 类型=向量模型 '
+        '(embed_api) 的 provider (OpenAI 兼容 /embeddings)。')
 
 def get_default_llm_provider_id() -> str | None:
     """默认 LLM: default_llm > XSF_LLM_METHOD (匹配 id) > 首个 llm_chat。"""

@@ -130,6 +130,14 @@ def _toc_hits(conn, query: str, limit: int = 50) -> dict:
                 params + [limit])]
         except sqlite3.OperationalError:
             return {}
+    # 语义路 (P2, 2026-12-02): 有向量时按 cosine 补节点, 与词面路并集
+    try:
+        from .toc_embed import semantic_node_ids
+        sem = semantic_node_ids(conn, q, topk=20)
+        if sem:
+            ids = list(dict.fromkeys(list(ids) + sem))[:limit * 2]
+    except Exception:
+        pass
     if not ids:
         return {}
     ph = ','.join('?' * len(ids))
