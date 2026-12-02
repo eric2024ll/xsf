@@ -210,6 +210,67 @@ def _pdf_path(collection: str, doc_id: int, linked_pdf: str = None):
     return None
 
 
+def index_doc(conn, collection: str, doc_id: int,
+              bookmarks: bool = True, rebuild_fts: bool = True) -> dict:
+    """重建单篇文献的目录树 (卡 + 书签), 幂等。
+
+    入库/保存目录卡后由 toc_service 调用; 无卡无书签时清空该篇节点。
+    返回 {'card_nodes': n, 'bookmark_nodes': n, 'has_pdf': bool}。
+    """
+    out = {'card_nodes': 0, 'bookmark_nodes': 0, 'has_pdf': False}
+    row = conn.execute(
+        "SELECT page_count, linked_pdf FROM documents WHERE id = ?",
+        (doc_id,)).fetchone()
+    if row is None:
+        return out
+    page_count = row['page_count']
+
+    # ① 目录卡 (含 draft: 召回优先)
+    card = conn.execute(
+        "SELECT content, status FROM doc_cards "
+        "WHERE doc_id = ? AND kind = 'toc'", (doc_id,)).fetchone()
+    if card is not None:
+        nodes = card_nodes(card['content'], card['status'])
+        out['card_nodes'] = replace_doc_nodes(
+            conn, doc_id, nodes, 'card', 'printed')
+        finalize_ranges(conn, doc_id, 'card', page_count)
+    else:
+        conn.execute("DELETE FROM doc_toc_nodes "
+                     "WHERE doc_id = ? AND source = 'card'", (doc_id,))
+
+    # ② PDF 内嵌书签
+    if bookmarks:
+        try:
+            import pymupdf
+        except ImportError:
+            pymupdf = None
+        if pymupdf is not None:
+            pdf = _pdf_path(collection, doc_id, row['linked_pdf'])
+            if pdf is not None:
+                out['has_pdf'] = True
+                try:
+                    d = pymupdf.open(str(pdf))
+                    try:
+                        toc = d.get_toc(simple=True)
+                    finally:
+                        d.close()
+                except Exception:
+                    toc = []
+                if toc:
+                    nodes = bookmark_nodes(toc)
+                    out['bookmark_nodes'] = replace_doc_nodes(
+                        conn, doc_id, nodes, 'bookmark', 'pdf')
+                    finalize_ranges(conn, doc_id, 'bookmark',
+                                    page_count or len(toc))
+                else:
+                    conn.execute(
+                        "DELETE FROM doc_toc_nodes "
+                        "WHERE doc_id = ? AND source = 'bookmark'", (doc_id,))
+    if rebuild_fts:
+        rebuild_toc_fts(conn, doc_id)
+    return out
+
+
 def index_collection(conn, collection: str, bookmarks: bool = True,
                      log=None) -> dict:
     """重建一个书架的目录树 (卡 + 书签), 幂等。
@@ -219,53 +280,26 @@ def index_collection(conn, collection: str, bookmarks: bool = True,
     """
     stats = {'cards': 0, 'card_nodes': 0, 'bookmarks': 0,
              'bookmark_nodes': 0, 'skipped': 0}
-
-    # ① 目录卡 (含 draft: 召回优先, status 只用于排序/展示)
     for row in conn.execute(
-            "SELECT doc_id, content, status FROM doc_cards WHERE kind='toc'"):
-        nodes = card_nodes(row['content'], row['status'])
-        n = replace_doc_nodes(conn, row['doc_id'], nodes, 'card', 'printed')
-        pg = conn.execute("SELECT page_count FROM documents WHERE id = ?",
-                          (row['doc_id'],)).fetchone()
-        finalize_ranges(conn, row['doc_id'], 'card',
-                        pg['page_count'] if pg else None)
-        stats['cards'] += 1
-        stats['card_nodes'] += n
+            "SELECT doc_id FROM doc_cards WHERE kind='toc'"):
+        r = index_doc(conn, collection, row['doc_id'],
+                      bookmarks=False, rebuild_fts=False)
+        if r['card_nodes']:
+            stats['cards'] += 1
+            stats['card_nodes'] += r['card_nodes']
 
-    # ② PDF 内嵌书签
     if bookmarks:
-        try:
-            import pymupdf
-        except ImportError:
-            pymupdf = None
-        if pymupdf is not None:
-            for row in conn.execute(
-                    "SELECT id, page_count, linked_pdf FROM documents"):
-                pdf = _pdf_path(collection, row['id'], row['linked_pdf'])
-                if pdf is None:
-                    stats['skipped'] += 1
-                    continue
-                try:
-                    d = pymupdf.open(str(pdf))
-                    try:
-                        toc = d.get_toc(simple=True)
-                    finally:
-                        d.close()
-                except Exception:
-                    stats['skipped'] += 1
-                    continue
-                if not toc:
-                    continue
-                nodes = bookmark_nodes(toc)
-                n = replace_doc_nodes(conn, row['id'], nodes,
-                                      'bookmark', 'pdf')
-                finalize_ranges(conn, row['id'], 'bookmark',
-                                row['page_count'] or len(toc))
+        for row in conn.execute("SELECT id FROM documents"):
+            r = index_doc(conn, collection, row['id'],
+                          bookmarks=True, rebuild_fts=False)
+            if r['bookmark_nodes']:
                 stats['bookmarks'] += 1
-                stats['bookmark_nodes'] += n
-                if log and stats['bookmarks'] % 100 == 0:
-                    log(f"  书签 {stats['bookmarks']} 篇 / "
-                        f"{stats['bookmark_nodes']} 节点")
+                stats['bookmark_nodes'] += r['bookmark_nodes']
+            elif not r['has_pdf']:
+                stats['skipped'] += 1
+            if log and stats['bookmarks'] and stats['bookmarks'] % 100 == 0:
+                log(f"  书签 {stats['bookmarks']} 篇 / "
+                    f"{stats['bookmark_nodes']} 节点")
 
     # toc 卡已迁到本表; 清掉 cards_fts 里的旧 toc 行, 避免双索引
     try:

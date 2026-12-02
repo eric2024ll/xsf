@@ -164,6 +164,8 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
     start_scan_threads()
+    from .toc_service import start as toc_start
+    toc_start()          # 目录树/向量后台同步 + 启动自愈
     yield
     shutdown_scan()
 
@@ -1350,6 +1352,8 @@ async def api_add(
                     await asyncio.to_thread(
                         _reg_attach, collection, doc_id, dst, True)
                     queued = _enqueue_extract(collection, doc_id, kind)
+                    from .toc_service import schedule_doc
+                    schedule_doc(collection, doc_id)
                     cross = _cross_collection_hits(fname, collection)
                     results.append({
                         "filename": fname,
@@ -1384,6 +1388,8 @@ async def api_add(
                 from .ingest import attach_original
                 await asyncio.to_thread(
                     attach_original, collection, r['doc_id'], dst, True)
+                from .toc_service import schedule_doc
+                schedule_doc(collection, r['doc_id'])
                 cross = _cross_collection_hits(fname, collection)
                 entry = {
                     "filename": fname,
@@ -1990,13 +1996,41 @@ async def api_docs_query(
                                 "errors": errs}
                     except sqlite3.OperationalError:
                         pass
+
+                # 目录树 / 向量状态 (2026-12-02, 文献列表列)
+                toc_map = {}
+                if doc_ids:
+                    try:
+                        ph = ",".join("?" * len(doc_ids))
+                        for tr in conn.execute(
+                                f"SELECT doc_id, COUNT(*) AS n, "
+                                f"COUNT(embedding) AS e "
+                                f"FROM doc_toc_nodes WHERE doc_id IN ({ph}) "
+                                f"GROUP BY doc_id", doc_ids):
+                            toc_map[tr["doc_id"]] = {
+                                "nodes": tr["n"], "embedded": tr["e"]}
+                    except sqlite3.OperationalError:
+                        pass
             finally:
                 conn.close()
 
+            from .toc_service import state_of
             docs = []
             for r in rows:
                 d = dict(r)
                 d["ocr_state"] = state_map.get(d["id"])
+                t = toc_map.get(d["id"])
+                if t:
+                    st = state_of(collection, d["id"]) or {}
+                    if st.get("status") == "running":
+                        t["status"] = "running"
+                    elif t["embedded"] >= t["nodes"]:
+                        t["status"] = "done"
+                    else:
+                        t["status"] = "pending"
+                    d["toc"] = t
+                else:
+                    d["toc"] = None
                 docs.append(d)
 
             return {
@@ -4185,6 +4219,9 @@ async def api_card_save(collection: str, doc_id: int,
             if row:
                 _card_fts_sync(conn, row["id"])
             conn.commit()
+            if kind == 'toc':
+                from .toc_service import schedule_doc
+                schedule_doc(collection, doc_id, rebuild_vec=True)
             return {"ok": True}
         finally:
             conn.close()

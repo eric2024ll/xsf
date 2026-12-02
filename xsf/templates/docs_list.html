@@ -7,6 +7,10 @@
 <title>文献列表 — 小書房</title>
 <link rel="stylesheet" href="/static/app.css?v={{ static_v }}">
 <style>
+.toc-badge { font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+.toc-badge.ok { color: #047857; background: #d1fae5; }
+.toc-badge.wait { color: #92400e; background: #fef3c7; }
+.toc-badge.run { color: #1d4ed8; background: #dbeafe; }
 .container{max-width:1200px;margin:0 auto;padding:20px;}
 .top-bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px;}
 .scan-badge{font-size:0.78rem;color:var(--text-muted);background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:3px 10px;cursor:help;white-space:nowrap;}
@@ -174,12 +178,13 @@ td .badge.mastersthesis{background:#e8f2f8;color:#2c7da0;}
         <th>标题 / 作者</th>
         <th>类型</th>
         <th>页数</th>
+        <th title="目录树节点 / 向量">目录</th>
         <th>创建时间</th>
         <th>操作</th>
       </tr>
     </thead>
     <tbody id="docTableBody">
-      <tr><td colspan="7" class="empty">加载中…</td></tr>
+      <tr><td colspan="8" class="empty">加载中…</td></tr>
     </tbody>
   </table>
  </div>
@@ -366,7 +371,7 @@ async function loadPage(page){
   state.page = page;
   const url = '/collections/' + encodeURIComponent(collection) + '/docs/query?' + buildParams();
   const tbody = document.getElementById('docTableBody');
-  tbody.innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="8" class="empty">加载中…</td></tr>';
   try{
     const r = await fetch(url);
     const data = await r.json();
@@ -582,10 +587,17 @@ function escapeHtml(s){
 }
 function attrEsc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;');}
 
+function tocBadge(t){
+  if(!t) return '<span style="color:var(--text-muted);">—</span>';
+  if(t.status === 'running') return '<span class="toc-badge run">处理中</span>';
+  if(t.status === 'done') return '<span class="toc-badge ok" title="'+t.nodes+' 节点 · 向量已就绪">✓</span>';
+  return '<span class="toc-badge wait" title="已建 '+t.nodes+' 节点 · 待嵌 '+(t.nodes-t.embedded)+'">待嵌 '+(t.nodes-t.embedded)+'</span>';
+}
+
 function renderTable(docs){
   const tbody = document.getElementById('docTableBody');
   if(!docs || docs.length === 0){
-    tbody.innerHTML = '<tr><td colspan="7" class="empty">没有文献</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">没有文献</td></tr>';
     return;
   }
   let html = '';
@@ -601,6 +613,7 @@ function renderTable(docs){
         '<div>' + tags + '</div></td>' +
       '<td>' + typeBadge(d.bib_type) + '</td>' +
       '<td>' + (d.page_count || '-') + ocrBadge(d) + '</td>' +
+      '<td>' + tocBadge(d.toc) + '</td>' +
       '<td>' + fmtDate(d.created_at) + '</td>' +
       '<td class="actions">' +
         '<a class="btn-read" href="/collections/' + collEnc + '/doc/' + d.id + '/proofread">细读</a>' +

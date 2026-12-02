@@ -51,7 +51,7 @@ def node_text(label: str, path: str, summary: str = '') -> str:
 
 def embed_pending(conn, provider_id: str = None, limit: int = None,
                   batch: int = _BATCH, rebuild: bool = False,
-                  logger=None) -> dict:
+                  doc_id: int = None, logger=None) -> dict:
     """给待嵌入节点生成向量 (幂等; rebuild=True 全部重算)。
 
     返回 {'model': str, 'done': n, 'failed': n, 'skipped': n}。
@@ -62,7 +62,12 @@ def embed_pending(conn, provider_id: str = None, limit: int = None,
     cfg = get_embed_provider_cfg(provider_id)
     model = cfg.get('model') or 'qwen3.7-text-embedding-flash'
 
-    where = '' if rebuild else "WHERE embedding IS NULL"
+    conds = []
+    if not rebuild:
+        conds.append("embedding IS NULL")
+    if doc_id is not None:
+        conds.append(f"doc_id = {int(doc_id)}")
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
     rows = conn.execute(
         f"SELECT id, label, path, summary, embed_model FROM doc_toc_nodes "
         f"{where} ORDER BY doc_id, seq").fetchall()
