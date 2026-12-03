@@ -3463,20 +3463,11 @@ async def api_import_shelf_run(stage_id: str, request: Request):
                                 f"INSERT INTO revision_log ({','.join(rcols)}) "
                                 f"VALUES ({','.join('?' * len(rcols))})",
                                 [r.get(c) for c in rcols])
-                    # 卡片 + 目录树随文献并入 (2026-12-02)
-                    if _table_exists(src, 'doc_cards') and _table_exists(dst, 'doc_cards'):
-                        ccols = [c for c in _transfer_cols(src, 'doc_cards')
-                                 if c != 'id']
-                        for r in src.execute(
-                                'SELECT * FROM doc_cards WHERE doc_id = ?',
-                                (old_id,)).fetchall():
-                            r = dict(r)
-                            r['doc_id'] = new_id
-                            dst.execute(
-                                f"INSERT INTO doc_cards ({','.join(ccols)}) "
-                                f"VALUES ({','.join('?' * len(ccols))})",
-                                [r.get(c) for c in ccols])
-                    _copy_doc_nodes(src, dst, old_id, new_id)
+                    # 其余关联表按转移/逐篇导入同一口径并入
+                    # (卡/目录树/批注/转录/页状态/实体卡; lines/blocks/rev 已搬)
+                    _copy_doc_rows(src, dst, old_id, new_id,
+                                   skip=('lines', 'blocks_fts',
+                                         'revision_log'))
                     # 原件: 包内 files/<旧id>/ → 归一化落盘 files/<新id>/
                     fdir = Path(tmp_dir) / 'files' / str(old_id)
                     if fdir.is_dir():
@@ -3707,6 +3698,11 @@ def _copy_doc_rows(src, dst, old_id, new_id, skip=()):
 
     # 目录树 (PageIndex P1, 2026-12-02): 随文献转移/导入, 含向量
     _copy_doc_nodes(src, dst, old_id, new_id)
+    try:
+        from .search import _COV_CACHE
+        _COV_CACHE.clear()      # 分母变了, 覆盖率缓存失效
+    except Exception:
+        pass
 
 
 def _copy_doc_entities(src, dst, old_id) -> int:

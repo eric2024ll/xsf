@@ -160,6 +160,12 @@ def semantic_node_ids(conn, query: str, topk: int = 20,
     if loaded is None:
         return []
     ids, mat, stored_model = loaded
+    # 模型一致性: 转移/导入的向量可能来自另一模型, 维度相同也语义不兼容
+    if model is None:
+        try:
+            model = get_embed_provider_cfg(provider_id).get('model')
+        except Exception:
+            model = None
     if model and stored_model and model != stored_model:
         return []
     qk = (provider_id or '', query)
