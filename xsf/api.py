@@ -121,7 +121,7 @@ def _bg_job_start_progress(kind: str, fn) -> str:
 
 from .suspect import detect_suspect
 
-_VERSION = "0.3.0"
+_VERSION = "0.3.8"
 
 _BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(_BASE_DIR / "templates"))
