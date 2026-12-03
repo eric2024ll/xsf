@@ -41,6 +41,30 @@ def _load_confusions() -> dict[str, set[str]]:
 _CONFUSIONS = _load_confusions()
 
 
+# 查询脚手架停用词表 (X-6, 2026-12-03): 数据文件 xsf/data/query_stopwords.tsv
+# (带 provenance, 同 ocr_confusions 纪律)。自然语言句的脚手架词/单字虚词
+# 进 AND 计划会全灭块级通道 (实测: 原句查书院只剩 toc 10 篇; 剔除后
+# block_cooc 151 篇)。只在多 token 查询过滤, 单 token 不过滤; 剔除逐词
+# 记 relaxation (stopword_dropped), 不静默降级 (不变量 2)。
+def _load_query_stopwords() -> frozenset[str]:
+    path = Path(__file__).parent / 'data' / 'query_stopwords.tsv'
+    words: set[str] = set()
+    try:
+        for line in path.read_text(encoding='utf-8').splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            w = line.split('\t')[0].strip()
+            if w:
+                words.add(w)
+    except OSError:
+        pass
+    return frozenset(words)
+
+
+_QUERY_STOP = _load_query_stopwords()
+
+
 def _char_variants(ch: str) -> list[str]:
     """单字的所有繁简变体。"""
     return list({ch, _s2t.convert(ch), _t2s.convert(ch)})
@@ -256,6 +280,12 @@ def _fts_plan_parts(query: str) -> tuple[list[str], list[list[str]], list]:
     if not tokens:
         return [], [], []
     parts, like_groups, relaxation = [], [], []
+    if len(tokens) > 1:  # X-6: 多 token 才过滤, 单 token 查询不受影响
+        kept = [t for t in tokens if t not in _QUERY_STOP]
+        if kept and len(kept) < len(tokens):
+            relaxation.extend({'step': 'stopword_dropped', 'token': t}
+                              for t in tokens if t in _QUERY_STOP)
+            tokens = kept
     for t in tokens:
         variants = sorted(_all_variants(t))
         if len(variants) > 32:
@@ -531,6 +561,79 @@ def shelf_coverage(conn, collection: str, label: str = None,
     if len(_COV_CACHE) > 64:
         _COV_CACHE.clear()
     return dict(data)
+
+
+
+def search_verify(query: str, collection: str,
+                  limit: int = 5000, offset: int = 0,
+                  max_blocks: int = 100000) -> dict:
+    """verify 穷尽通道 (召回契约 §4/§6, X-7, 2026-12-03): 按短语穷尽全部
+    出现位置——raw 原文列 trigram 短语检索 + 繁简/OCR 混淆变体 OR,
+    游标分页 (limit/offset), 超 max_blocks 标 truncated (不可穷尽)。
+    与 discover (search/search_grouped) 的分工: discover 管文档级最大召回,
+    verify 管「出现过、在哪」——不排序不筛相关度。
+
+    不变量: 变体截断/混淆截断逐条记 relaxation; 零命中也回 variants
+    (「查无」必须带已试通道账, L-5)。"""
+    conn = get_conn(collection)
+    try:
+        phrase = ''.join(ch for ch in query
+                         if ch not in _FTS_STRIP).strip()
+        if not phrase:
+            return {'query': query, 'collection': collection,
+                    'total': 0, 'offset': offset, 'limit': limit,
+                    'truncated': False, 'has_more': False,
+                    'results': [], 'variants': [],
+                    'relaxation': [{'step': 'empty_query'}],
+                    'coverage': shelf_coverage(conn, collection)}
+        variants = sorted(_all_variants(phrase))
+        relaxation: list[dict] = []
+        if len(variants) > 32:
+            relaxation.append({'step': 'variant_truncated', 'token': phrase,
+                               'kept': 32, 'total': len(variants)})
+            variants = variants[:32]
+        if _CONFUSIONS:
+            conf = _confusion_variants(phrase, variants)
+            budget = max(0, 64 - len(variants))
+            if len(conf) > budget:
+                relaxation.append({'step': 'confusion_truncated',
+                                   'token': phrase, 'kept': budget,
+                                   'total': len(conf)})
+                conf = conf[:budget]
+            variants = variants + conf
+        match_expr = ' OR '.join(f'raw:"{v}"' for v in variants)
+        total = conn.execute(
+            "SELECT COUNT(*) FROM blocks_fts WHERE blocks_fts MATCH ?",
+            (match_expr,)).fetchone()[0]
+        rows = conn.execute(
+            "SELECT doc_id, page_num, block_num, raw FROM blocks_fts "
+            "WHERE blocks_fts MATCH ? "
+            "ORDER BY doc_id, page_num, block_num LIMIT ? OFFSET ?",
+            (match_expr, limit, offset)).fetchall()
+        results = []
+        for doc_id, page_num, block_num, raw in rows:
+            raw = raw or ''
+            pos = -1
+            for v in variants:
+                pos = raw.find(v)
+                if pos >= 0:
+                    break
+            excerpt = (raw[max(0, pos - 60): pos + len(phrase) + 80]
+                       if pos >= 0 else raw[:200])
+            results.append({'doc_id': doc_id, 'page_num': page_num,
+                            'block_num': block_num,
+                            'channels': ['verify_phrase'],
+                            'excerpt': excerpt})
+        return {'query': query, 'collection': collection,
+                'total': total, 'offset': offset, 'limit': limit,
+                'truncated': total > max_blocks,
+                'has_more': offset + len(results) < total,
+                'max_blocks': max_blocks,
+                'results': results, 'variants': variants[:16],
+                'relaxation': relaxation,
+                'coverage': shelf_coverage(conn, collection)}
+    finally:
+        conn.close()
 
 
 def search(query: str, collection: str,

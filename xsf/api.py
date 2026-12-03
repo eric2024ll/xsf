@@ -36,7 +36,7 @@ from .read import (
     ensure_read_tables, save_annotation, annotation_row, search_annotations,
     vision_providers as read_vision_providers, ask as read_ask,
 )
-from .search import (search, search_grouped, count_hits, get_block_lines,
+from .search import (search, search_grouped, search_verify, count_hits, get_block_lines,
                      get_context, get_highlight_terms)
 from .bib_utils import (
     generate_cite_key, sync_doc_fields, parse_bib_data, to_bibtex,
@@ -915,6 +915,51 @@ async def api_search_grouped(collection: str, q: str,
                 "effective_query": res.get('effective_query')}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/collections/{collection}/search-verify")
+async def api_search_verify(collection: str, q: str, limit: int = 5000,
+                            offset: int = 0, max_blocks: int = 100000):
+    """verify 穷尽通道 (召回契约 §4/§6, X-7): 按短语穷尽全部出现位置。
+
+    与 /search (rank 序 top-k) 的分工: verify 不筛相关度, 只要「出现过、
+    在哪」——查证类 agent (X-7 消费面: fast-context / lit-search) 用它
+    做原文穷尽与 OCR 变体并查。不变量: 零命中也回 variants (查无带账)。"""
+    bad = _collection_400(collection)
+    if bad is not None:
+        return bad
+    limit = max(1, min(int(limit or 5000), 5000))
+    offset = max(0, int(offset or 0))
+    max_blocks = max(1, min(int(max_blocks or 100000), 1000000))
+    try:
+        res = search_verify(q, collection, limit=limit, offset=offset,
+                            max_blocks=max_blocks)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+    doc_ids = sorted({r["doc_id"] for r in res["results"]})
+    meta = {}
+    if doc_ids:
+        conn = get_conn(collection)
+        try:
+            qmarks = ",".join("?" * len(doc_ids))
+            for d in conn.execute(
+                    f"SELECT id, title, filename, cite_key FROM documents "
+                    f"WHERE id IN ({qmarks})", doc_ids).fetchall():
+                meta[d[0]] = {"title": d[1], "filename": d[2],
+                              "cite_key": d[3]}
+        finally:
+            conn.close()
+    for r in res["results"]:
+        m = meta.get(r["doc_id"]) or {}
+        r["cite_key"] = m.get("cite_key")
+        r["title"] = m.get("title") or m.get("filename")
+    return {"query": q, "collection": collection,
+            "total": res["total"], "offset": res["offset"],
+            "limit": res["limit"], "truncated": res["truncated"],
+            "has_more": res["has_more"], "max_blocks": res["max_blocks"],
+            "results": res["results"], "variants": res["variants"],
+            "relaxation": res["relaxation"], "coverage": res["coverage"],
+            "index_version": _index_version(collection)}
 
 
 # ── 检索未命中轨迹 (C1) ────────────────────────────────
