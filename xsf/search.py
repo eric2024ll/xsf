@@ -265,6 +265,21 @@ def _query_tokens(query: str) -> list[str]:
     return tokens
 
 
+# X-8: IDF 自动停用阈值 (双轨停用词的自动层; 人工层 = query_stopwords.tsv)
+_IDF_DROP_RATIO = 0.3
+
+
+def _plan_tokens(query: str) -> list[str]:
+    """规划 token 序 (与 _fts_plan_parts 的 parts/like_groups 对齐):
+    同一 X-6 停用词过滤口径, 按长度分列。"""
+    toks = _query_tokens(query)
+    if len(toks) > 1:
+        kept = [t for t in toks if t not in _QUERY_STOP]
+        if kept:
+            toks = kept
+    return toks
+
+
 def _fts_plan_parts(query: str) -> tuple[list[str], list[list[str]], list]:
     """检索计划分解 (2026-12-02 召回契约): 逐 token 的 FTS 段与短词 LIKE 组,
     附变体截断的 relaxation 记录。
@@ -714,15 +729,22 @@ def _search_grouped_core(query: str, collection: str,
                    label: str = None, exclude: str = None,
                    year_from: int = None, year_to: int = None,
                    deep: bool = False, provider_id: str = None) -> dict:
-    """按文档聚合命中 (召回契约 2026-12-02): 双通道并集 + 通道标注。
+    """按文档聚合命中 (召回契约 2026-12-02 + X-8 弱 AND, 2026-12-03):
+    双通道并集 + 通道标注。
 
-    - block_cooc: 块级 AND (原有语义, 词同块共现, 强证据)
-    - doc_cooc: 文档级共现 (逐词文档级交集, 补回跨块漏检, 弱证据)
-    排序: block_cooc 在前 (命中块数降序/最佳 rank), doc_cooc 在后。
+    - block_cooc: 块级 AND (词同块共现, 强证据通道, 保留)
+    - doc_cooc: 文档级弱 AND (X-8): 逐词文档集**并集**——≥1 词即入池,
+      命中词数 tok_n 随行返回供判定层加权; 精度归判定层 (召回导向裁定)
+    - IDF 自动停用 (X-8 双轨停用词的自动层): df 占比 > _IDF_DROP_RATIO
+      的词不参与并集与计数 (非判别词), 逐词记 relaxation (stopword_idf);
+      全部词都被 IDF 剔除时保底取 df 最小的一个。人工层 =
+      xsf/data/query_stopwords.tsv (X-6, plan 级过滤)
+    排序: block_cooc 在前 (命中块数降序/最佳 rank), doc_cooc 按 tok_n
+    降序, 其后 toc/title/transcript。
 
     返回 {'groups', 'total_docs', 'total_blocks', 'doc_cooc_docs',
-          'truncated', 'relaxation'}；groups 截断于 limit, 总数不受截断影响。
-    """
+          'truncated', 'relaxation', 'coverage'}；groups 截断于 limit,
+    总数不受截断影响。"""
     extra_where, filter_params = _search_filters(
         source_type, None, label, exclude, year_from, year_to)
 
@@ -756,31 +778,50 @@ def _search_grouped_core(query: str, collection: str,
         block_docs = {r['doc_id']: dict(r) for r in rows}
         total_blocks = sum(r['hit_count'] for r in rows)
 
-        # ② 文档级通道 (plain plan, 逐 token 文档级交集; 与 alias 扩展正交)
+        # ② 文档级通道 (X-8 弱 AND): 逐词文档集 → 并集 (≥1 词即入),
+        # tok_n = 命中词数; IDF 自动剔除非判别词 (双轨停用词的自动层)。
+        # 与 alias 扩展正交; token 序与 _fts_plan_parts 对齐 (同一过滤口径)。
         parts, like_groups, _ = _fts_plan_parts(query)
-        doc_intersect = None
-        for part in parts:
-            s = {r[0] for r in conn.execute(
+        tokens = _plan_tokens(query)
+        tok_parts = [t for t in tokens if len(t) >= 3]
+        tok_likes = [t for t in tokens if len(t) < 3]
+        docs_total = max(1, cov.get('docs_searchable') or 1)
+        sets: list[tuple[str, set]] = []
+        for part, tok in zip(parts, tok_parts):
+            sset = {r[0] for r in conn.execute(
                 f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
                 f'JOIN documents d ON d.id = f.doc_id '
                 f'WHERE blocks_fts MATCH ?{extra_where}',
                 [part] + filter_params)}
-            doc_intersect = s if doc_intersect is None else (doc_intersect & s)
-            if not doc_intersect:
-                break
-        if doc_intersect is None or doc_intersect:
-            for variants in like_groups:
-                cond, vparams = _fts_where('', [variants])
-                s = {r[0] for r in conn.execute(
-                    f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
-                    f'JOIN documents d ON d.id = f.doc_id '
-                    f'WHERE {cond}{extra_where}',
-                    vparams + filter_params)}
-                doc_intersect = (s if doc_intersect is None
-                                 else (doc_intersect & s))
-                if not doc_intersect:
-                    break
-        doc_intersect = doc_intersect or set()
+            sets.append((tok, sset))
+        for variants, tok in zip(like_groups, tok_likes):
+            cond, vparams = _fts_where('', [variants])
+            sset = {r[0] for r in conn.execute(
+                f'SELECT DISTINCT f.doc_id FROM blocks_fts f '
+                f'JOIN documents d ON d.id = f.doc_id '
+                f'WHERE {cond}{extra_where}',
+                vparams + filter_params)}
+            sets.append((tok, sset))
+        dropped_idf = []
+        kept_sets: list[tuple[str, set]] = []
+        for tok, sset in sets:
+            if len(sset) / docs_total > _IDF_DROP_RATIO:
+                dropped_idf.append((tok, sset))
+            else:
+                kept_sets.append((tok, sset))
+        if dropped_idf:
+            if not kept_sets:  # 全是高频词 → 保底取 df 最小的一个
+                kept_sets = [min(dropped_idf, key=lambda x: len(x[1]))]
+            relaxation.extend(
+                {'step': 'stopword_idf', 'token': tok,
+                 'df': len(sset), 'ratio': round(len(sset) / docs_total, 3)}
+                for tok, sset in dropped_idf
+                if (tok, sset) not in kept_sets)
+        doc_union: dict[int, int] = {}
+        for tok, sset in kept_sets:
+            for did in sset:
+                doc_union[did] = doc_union.get(did, 0) + 1
+        doc_intersect = set(doc_union)  # 兼容并集下游 (toc deep 候选等)
 
         # ③ 目录树通道 (2026-12-02 PageIndex P1): 节点命中 + 范围内块加权
         toc_hits = _toc_hits(conn, query)
@@ -855,6 +896,8 @@ def _search_grouped_core(query: str, collection: str,
             if did in block_docs:
                 g = dict(block_docs[did])
                 g['channels'] = ['block_cooc']
+                # 块级 AND = 全部保留词同块共现 → tok_n = 保留词数
+                g['tok_n'] = len(kept_sets)
                 if did in toc_hits:
                     g['section_hits'] = section_hits.get(did, 0)
                     g['deep_picked'] = did in deep_docs
@@ -878,10 +921,11 @@ def _search_grouped_core(query: str, collection: str,
                          n.get('via') == 'lex' for n in toc_hits[did])
                          else 'sem'),
                      'deep_picked': did in deep_docs}
-            elif did in doc_intersect:
+            elif did in doc_union:
                 g = {'doc_id': did, 'filename': m['filename'],
                      'title': m['title'], 'cite_key': m['cite_key'],
                      'hit_count': 0, 'best_rank': 0,
+                     'tok_n': doc_union.get(did, 0),
                      'channels': ['doc_cooc']}
             elif did in title_docs:
                 g = {'doc_id': did, 'filename': m['filename'],
@@ -912,9 +956,14 @@ def _search_grouped_core(query: str, collection: str,
                         -ratio, -hc, g['best_rank'])
             groups.sort(key=_sk)
         else:
-            groups.sort(key=lambda g: (
-                order.get(g['channels'][0], 9), -g['hit_count'],
-                g['best_rank']))
+            def _wk(g):
+                # doc_cooc (弱 AND) 用命中词数排序, 其余用命中块数
+                primary = (-(g.get('tok_n') or 0)
+                           if g['channels'][0] == 'doc_cooc'
+                           else -g['hit_count'])
+                return (order.get(g['channels'][0], 9), primary,
+                        g['best_rank'])
+            groups.sort(key=_wk)
         return {'groups': groups[:max(1, int(limit))],
                 'total_docs': len(groups),
                 'total_blocks': total_blocks,
