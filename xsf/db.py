@@ -648,11 +648,20 @@ def _strip_html(s: str) -> str:
 
 
 def rebuild_blocks_fts(conn, clean: bool = True):
-    """整表重建 blocks_fts (raw/translit 从 lines 重算), 2026-12-02。
+    """v3 (X-10, 2026-12-05): 以 lines 为事实源按【块级】重建 blocks_fts。
 
-    FTS5 逐行 UPDATE 极慢 → 建新表批量插入后替换。
-    clean=True 时去索引原文的 HTML 标签 (reindex 用)。
-    幂等: 可反复运行; 索引内容以 lines 为事实源。
+    旧行为: 沿旧 blocks_fts 行逐行 JOIN lines 取 raw —— 在「页级行」书架
+    (blocks_fts 每页 block 0 一行, lines 为块级 1..N, 如两岸三交架)
+    JOIN 落空 → raw 全空 (X-10: 93% 空, verify 通道在该架失效)。
+
+    本版:
+    - lines 按 (doc_id,page_num,block_num≥1) 分组 → 块级行
+      (raw = 行文本连接 [clean 去HTML], text = ingest._tokenize 重算,
+       trans/translit 聚合)
+    - block_num 0/NULL 的行 → 页级兜底行 (block 0, 纯整页扫描来源)
+    - 旧表行中 lines 未覆盖的 (doc_id,page_num,block_num) → 原样保留
+      (防丢: 无 lines 的文档/页不丢文本)
+    幂等; 索引内容以 lines 为事实源。
     """
     try:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(blocks_fts)")]
@@ -660,27 +669,50 @@ def rebuild_blocks_fts(conn, clean: bool = True):
         return 0
     if not cols:
         return 0
+    from .ingest import _tokenize  # 运行时导入 (ingest 已加载, 避免循环)
+
+    conn.execute("DROP TABLE IF EXISTS blocks_fts_new")  # 上次中断残留防护
     conn.execute("""CREATE VIRTUAL TABLE blocks_fts_new USING fts5(
         doc_id UNINDEXED, page_num UNINDEXED, block_num UNINDEXED,
         text, trans, raw, translit, tokenize='trigram')""")
     cur = conn.execute("""
-        SELECT f.doc_id, f.page_num, f.block_num, f.text, f.trans,
-               (SELECT GROUP_CONCAT(x, ' ') FROM (
-                   SELECT l2.text AS x FROM lines l2
-                   WHERE l2.doc_id = f.doc_id AND l2.page_num = f.page_num
-                     AND l2.block_num = f.block_num
-                   ORDER BY l2.line_num)) AS raw,
-               (SELECT MAX(l3.translit) FROM lines l3
-                WHERE l3.doc_id = f.doc_id AND l3.page_num = f.page_num
-                  AND l3.block_num = f.block_num) AS translit
-        FROM blocks_fts f""")
+        SELECT g.doc_id, g.page_num, g.bnum,
+          (SELECT GROUP_CONCAT(x, ' ') FROM (
+             SELECT l2.text AS x FROM lines l2
+             WHERE l2.doc_id = g.doc_id AND l2.page_num = g.page_num
+               AND COALESCE(l2.block_num, 0) = g.bnum
+             ORDER BY l2.line_num)) AS raw_full,
+          (SELECT GROUP_CONCAT(x, ' ') FROM (
+             SELECT l2.trans AS x FROM lines l2
+             WHERE l2.doc_id = g.doc_id AND l2.page_num = g.page_num
+               AND COALESCE(l2.block_num, 0) = g.bnum
+               AND l2.trans IS NOT NULL AND l2.trans != ''
+             ORDER BY l2.line_num)) AS trans,
+          (SELECT MAX(l3.translit) FROM lines l3
+           WHERE l3.doc_id = g.doc_id AND l3.page_num = g.page_num
+             AND COALESCE(l3.block_num, 0) = g.bnum) AS translit
+        FROM (
+          SELECT doc_id, page_num,
+                 CASE WHEN block_num IS NULL THEN 0 ELSE block_num END AS bnum,
+                 MIN(line_num) AS minln
+          FROM lines
+          WHERE text IS NOT NULL AND text != ''
+          GROUP BY doc_id, page_num,
+                   CASE WHEN block_num IS NULL THEN 0 ELSE block_num END
+        ) AS g ORDER BY g.doc_id, g.page_num, g.bnum""")
     n = 0
     batch = []
+    covered = set()
+    covered_pages = set()
     for r in cur:
-        raw = r[5]
-        if clean and raw:
-            raw = _strip_html(raw)
-        batch.append((r[0], r[1], r[2], r[3], r[4], raw, r[6]))
+        doc_id, page_num, bnum = r[0], r[1], r[2]
+        raw_full = r[3] or ''
+        raw = _strip_html(raw_full) if clean and raw_full else raw_full
+        text = _tokenize(raw)
+        batch.append((doc_id, page_num, bnum, text, r[4] or None,
+                      raw, r[5]))
+        covered.add((doc_id, page_num, bnum))
+        covered_pages.add((doc_id, page_num))
         if len(batch) >= 5000:
             conn.executemany(
                 "INSERT INTO blocks_fts_new "
@@ -694,6 +726,18 @@ def rebuild_blocks_fts(conn, clean: bool = True):
             "(doc_id,page_num,block_num,text,trans,raw,translit) "
             "VALUES (?,?,?,?,?,?,?)", batch)
         n += len(batch)
+    # 兜底①: lines 覆盖不到的旧表行 (无 lines 的文档/页) 原样保留
+    # 判定粒度 = (doc_id,page_num): 页已有块行则旧行是重复内容, 不携带
+    for orow in conn.execute(
+            "SELECT doc_id, page_num, block_num, text, trans FROM blocks_fts"):
+        if (orow[0], orow[1]) not in covered_pages:
+            conn.execute(
+                "INSERT INTO blocks_fts_new "
+                "(doc_id,page_num,block_num,text,trans,raw,translit) "
+                "VALUES (?,?,?,?,NULL,?,NULL)",
+                (orow[0], orow[1], orow[2], orow[3], orow[4]))
+            covered.add((orow[0], orow[1], orow[2]))
+            n += 1
     conn.execute("DROP TABLE blocks_fts")
     conn.execute("ALTER TABLE blocks_fts_new RENAME TO blocks_fts")
     conn.commit()

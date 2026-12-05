@@ -588,8 +588,23 @@ def cmd_reindex(args):
     if not colls:
         print('暂无书架')
         return
+    # 重建为整表替换 (X-10 修复 v3): 先备份各书架 DB (镜像 clean-orphans)
     for coll in colls:
-        _require_collection(coll)
+        _require_collection(coll)  # 先校验, 不存在的书架快速报错
+    import sqlite3 as _sql
+    from .config import get_db_path
+    backup_dir = (get_data_dir() / 'backup' / 'reindex')
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for coll in colls:
+        bak = backup_dir / f'{coll}.db'
+        if not bak.exists():
+            src = _sql.connect(get_db_path(coll))
+            dst = _sql.connect(str(bak))
+            src.backup(dst)
+            dst.close()
+            src.close()
+            print(f'  备份: {bak}')
+    for coll in colls:
         init_db(coll)          # 老库迁移 (blocks_fts 加列)
         conn = get_conn(coll)
         try:
