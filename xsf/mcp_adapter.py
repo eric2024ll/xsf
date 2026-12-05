@@ -6,31 +6,24 @@ MCP server, 背后走 xsf FTS5 关键词检索 (毫秒级, 零 LLM 成本).
     xsf-mcp
 
 环境变量:
-    XSF_BASE_URL     xsf Web 基址 (默认 https://127.0.0.1:8090, 8090 原生 TLS)
+    XSF_BASE_URL     xsf Web 基址 (默认 http://localhost:8090)
 """
 
 import os
 
 import requests
-import urllib3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from mcp.server import MCPServer
 
 mcp = MCPServer("xsf-search")
 
 _XSF_BASE = (os.environ.get('XSF_BASE_URL')
-             or 'https://127.0.0.1:8090').rstrip('/')
-
-# 8090 用 tailscale 证书做原生 TLS，证书签给 ts.net 域名，回环访问必须关校验
-_XSF_VERIFY = os.environ.get('XSF_VERIFY', '0') not in ('0', 'false', 'False')
+             or 'http://localhost:8090').rstrip('/')
 
 
 def _xsf_get(path: str, **kw) -> requests.Response:
     return requests.get(f'{_XSF_BASE}{path}',
-                        timeout=kw.pop('timeout', 30),
-                        verify=kw.pop('verify', _XSF_VERIFY), **kw)
+                        timeout=kw.pop('timeout', 30), **kw)
 
 
 def _fts5_search(query: str, collection: str, limit: int) -> dict:
