@@ -115,6 +115,7 @@ def build_parser():
     s.add_argument("-c", "--collection", required=True, help="书架名")
     s.add_argument("-n", "--limit", type=int, default=20)
     s.add_argument("--source-type", help="按来源标签过滤")
+    s.add_argument("--doc", type=int, help="限定单篇文献 (doc_id 过滤), 文内定位用")
 
     s = sub.add_parser("context", parents=[common], help="命中块的上下文行")
     s.add_argument("doc_id", type=int)
@@ -122,13 +123,6 @@ def build_parser():
     s.add_argument("block", type=int)
     s.add_argument("-c", "--collection", required=True, help="书架名")
     s.add_argument("-r", "--radius", type=int, default=1)
-
-    s = sub.add_parser("content", parents=[common], help="文献全文 (页/块/行结构)")
-    s.add_argument("doc_id", type=int)
-    s.add_argument("-c", "--collection", required=True, help="书架名")
-    s.add_argument("--page", type=int, help="只返回该页 (省略=全部页)")
-    s.add_argument("--limit", type=int, default=0, help="最大行数, 0=不限")
-    s.add_argument("-q", "--highlight", help="高亮词 (输出加 <mark>, 需配合 --mark 保留)")
 
     s = sub.add_parser("hits", parents=[common], help="关键词在文内的全部命中位置")
     s.add_argument("doc_id", type=int)
@@ -178,14 +172,12 @@ def main():
         data = get("/api/collections")
     elif a.cmd == "search":
         data = get(f"/collections/{enc(a.collection)}/search",
-                   {"q": a.q, "limit": a.limit, "source_type": a.source_type})
+                   {"q": a.q, "limit": a.limit, "source_type": a.source_type,
+                    "doc_id": a.doc})
     elif a.cmd == "context":
         data = get(f"/collections/{enc(a.collection)}"
                    f"/context/{a.doc_id}/{a.page}/{a.block}",
                    {"radius": a.radius})
-    elif a.cmd == "content":
-        data = get(f"/collections/{enc(a.collection)}/doc/{a.doc_id}/content",
-                   {"page": a.page, "limit": a.limit, "q": a.highlight})
     elif a.cmd == "hits":
         data = get(f"/collections/{enc(a.collection)}/doc/{a.doc_id}/hits",
                    {"keyword": a.keyword})
