@@ -13,6 +13,8 @@ DEFAULT_URLS = [
     "http://127.0.0.1:8090",     # ① 本机服务, 优先
     "http://192.168.1.113:8090", # ② 内网 GPU 机, 顺延
 ]
+# 页面级预览链接基址 (全库引注标准, 见 mem 仓 AGENTS.md; 本机专用)
+PREVIEW_BASE = os.environ.get("XSF_PREVIEW_URL", "http://100.102.64.68:8090")
 PROBE_TIMEOUT = 2
 _active_url = None
 
@@ -163,11 +165,25 @@ def build_parser():
     s.add_argument("entity_id", type=int)
     s.add_argument("-c", "--collection", required=True, help="书架名")
 
+    s = sub.add_parser("preview", parents=[common],
+                       help="拼页面级预览链接 (纯格式化, 不调服务)")
+    s.add_argument("doc_id", type=int, help="doc_id")
+    s.add_argument("-c", "--collection", required=True, help="书架名")
+    s.add_argument("--page", type=int, default=1, help="PDF 页码 (默认 1)")
+
     return p
 
 
 def main():
     a = build_parser().parse_args()
+    if a.cmd == "preview":
+        # 纯格式化: 不探活不调服务, 服务离线时也能拼链接 (文本引注兜底可读)
+        # 书架名不编码——对齐引注标准的可读形式 (浏览器/Obsidian 对中文 URL 直接纳)
+        url = (f"{PREVIEW_BASE}/collections/{a.collection}"
+               f"/doc/{a.doc_id}/preview?page={a.page}")
+        out({"url": url, "collection": a.collection, "doc_id": a.doc_id,
+             "page": a.page}, a.pretty)
+        return
     if a.cmd == "collections":
         data = get("/api/collections")
     elif a.cmd == "search":
