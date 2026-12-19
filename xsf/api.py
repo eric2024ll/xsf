@@ -44,6 +44,7 @@ from .bib_utils import (
     ensure_added,
     BIB_TYPE_FIELDS, BIB_TYPE_LABELS, BIB_FIELD_LABELS,
 )
+from . import metafields
 from .ingest import (
     ingest_scanned_pdf, ingest_markdown, ingest_image,
     ingest_native_pdf,
@@ -1669,6 +1670,16 @@ async def api_update_doc(collection: str, doc_id: int,
                 cur_bib_data = parse_bib_data(cur_bib_data_str) or {}
 
                 _orig_bib_data = parse_bib_data(row["bib_data"]) or {}
+                # 扩展字段/内部键校验 (2026-12-20 元数据改造 Phase 1):
+                # existing 传原值 → 存量非标准 enum 值可原样保存 (G1)
+                _errs = metafields.validate_bib_data(
+                    cur_bib_data, existing=_orig_bib_data)
+                if _errs:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": "；".join(_errs),
+                                 "details": _errs},
+                    )
                 # 入库日期显式化: 在已有书目数据上追加 added, 并清旧 urldate
                 # (2026-11-13 定稿: 不占用 biblatex urldate 语义, 不为空书目造 bib_data)
                 if cur_bib_data or _orig_bib_data:
@@ -2146,9 +2157,9 @@ def _md_frontmatter(doc) -> str:
     if doc["bib_type"]:
         fields["bib_type"] = doc["bib_type"]
     bib = parse_bib_data(doc["bib_data"]) or {}
-    for k, v in bib.items():
-        if v:
-            fields[k] = v
+    # 跳过内部键 (_*) 与扩展键 (xsf_*), 保持导出 frontmatter 干净
+    for k, v in metafields.exportable_fields(bib).items():
+        fields[k] = v
     if not fields:
         return ""
     lines = ["---"]
@@ -2296,6 +2307,17 @@ async def api_batch_patch(collection: str, request: Request):
                 bib_type = u.get("bib_type", "")
                 bib_data = u.get("bib_data", {})
                 if not doc_id or not bib_data:
+                    continue
+                # 扩展字段/内部键校验 (2026-12-20 元数据改造 Phase 1):
+                # 坏条目进 errors 不写入, 其余照常 apply (G5 前端配套提示)
+                _erow = conn.execute(
+                    "SELECT bib_data FROM documents WHERE id = ?",
+                    (doc_id,)).fetchone()
+                _ebib = parse_bib_data(_erow["bib_data"]) if _erow else None
+                _errs = metafields.validate_bib_data(
+                    bib_data, existing=_ebib or {})
+                if _errs:
+                    errors.append({"doc_id": doc_id, "errors": _errs})
                     continue
                 # 入库日期显式化 (同 PATCH 口径)
                 bib_data = ensure_added(
@@ -5514,6 +5536,7 @@ async def proofread_page(
                     bib_type_labels=BIB_TYPE_LABELS,
                     bib_field_labels=BIB_FIELD_LABELS,
                     bib_type_fields=BIB_TYPE_FIELDS,
+                    bib_metafields=metafields.frontend_payload(),
                     linked_pdf=linked_pdf,
                     doc_lang=(doc["lang"] or "zh") if "lang" in doc.keys() else "zh",
                     page_map=(lambda raw: {

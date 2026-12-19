@@ -1240,6 +1240,7 @@ renderDocTags();
 window.BIB_TYPE_LABELS = {{ bib_type_labels | default({}) | tojson }};
 window.BIB_TYPE_FIELDS = {{ bib_type_fields | default({}) | tojson }};
 window.BIB_FIELD_LABELS = {{ bib_field_labels | default({}) | tojson }};
+window.BIB_METAFIELDS = {{ bib_metafields | default({}) | tojson }};
 
 window.__bibOpts = {
   type: {{ bib_type | default('') | tojson }},
