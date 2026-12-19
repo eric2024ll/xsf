@@ -15,6 +15,8 @@ from pathlib import Path
 from opencc import OpenCC
 from pypinyin import lazy_pinyin, Style
 
+from . import metafields
+
 _t2s = OpenCC('t2s')
 
 BIB_TYPE_FIELDS = {
@@ -127,6 +129,10 @@ BIB_FIELD_LABELS = {
     "keywords": "关键词",
     "added": "入库日期",
 }
+
+# 扩展字段 (xsf_* 古籍/档案) + 内部键 (_profile/_prov_*) 标签并入
+# (2026-12-20 元数据改造 Phase 1; 注册表见 xsf/metafields.py)
+BIB_FIELD_LABELS.update(metafields.labels())
 
 
 def _slugify(text: str) -> str:
@@ -312,14 +318,19 @@ def parse_bib_data(raw: str) -> dict | None:
     return None
 
 
-def to_bibtex(cite_key: str, bib_type: str, bib_data: dict) -> str:
-    """将单条文献转为 BibTeX 格式字符串。"""
+def to_bibtex(cite_key: str, bib_type: str, bib_data: dict,
+              extended: bool = False) -> str:
+    """将单条文献转为 BibTeX 格式字符串。
+
+    默认跳过内部键 (_*) 与扩展键 (xsf_*); extended=True 时保留 xsf_* 供回环。
+    """
     ck = cite_key or "untitled"
     if not bib_type or not bib_data:
         title = (bib_data or {}).get("title", "") if bib_data else ""
         return f"@misc{{{ck},\n  title = {{{title}}},\n}}\n"
     lines = [f"{bib_type}{{{ck},"]
-    for key, val in bib_data.items():
+    for key, val in metafields.exportable_fields(bib_data,
+                                                 extended=extended).items():
         if val:
             lines.append(f"  {key} = {{{val}}},")
     if len(lines) > 1:
