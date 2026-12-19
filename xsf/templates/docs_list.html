@@ -1023,7 +1023,11 @@ async function applyBibMatch(){
     const d = await r.json();
     if(!r.ok){showMsg(d.error||'应用失败','err'); return;}
     closeBibMatch();
-    showMsg('已应用 '+d.applied+' 条元数据','ok');
+    if(d.errors && d.errors.length){
+      showMsg('已应用 '+d.applied+' 条，'+d.errors.length+' 条被拒: '+JSON.stringify(d.errors[0]),'err');
+    }else{
+      showMsg('已应用 '+d.applied+' 条元数据','ok');
+    }
     loadPage(state.page);
   }catch(e){showMsg('请求失败: '+e.message,'err');}
 }

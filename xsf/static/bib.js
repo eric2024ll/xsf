@@ -22,8 +22,16 @@ var bibEditor = (function() {
     readOnlyCiteKey: false,
     defaultAdded: '',
     extraFields: [],
+    profile: 'modern',
     panelEl: null,
   };
+
+  function _mf() { return window.BIB_METAFIELDS || null; }
+
+  function _isRegistryKey(k) {
+    var mf = _mf();
+    return !!(mf && mf.labels && Object.prototype.hasOwnProperty.call(mf.labels, k));
+  }
 
   var _pickData = null;
 
@@ -56,6 +64,14 @@ var bibEditor = (function() {
     _state.defaultAdded = opts.defaultAdded || '';
     _state.extraFields = [];
 
+    // 文献档 (2026-12-20 Phase 1): 缺省/非法值回落 modern
+    var mf = _mf();
+    var prof = _state.data._profile || 'modern';
+    if (mf && mf.profiles && !Object.prototype.hasOwnProperty.call(mf.profiles, prof)) {
+      prof = 'modern';
+    }
+    _state.profile = prof;
+
     // 入库日期显式化 (2026-11-13): 面板预填, 保存书目时落库; 已有值不覆盖
     if (!((_state.data.added || '').trim()) && _state.defaultAdded) {
       _state.data.added = _state.defaultAdded;
@@ -63,7 +79,9 @@ var bibEditor = (function() {
 
     var presetFields = (window.BIB_TYPE_FIELDS && window.BIB_TYPE_FIELDS[_state.type]) || [];
     for (var k in _state.data) {
-      if (!_data_has(presetFields, k)) _state.extraFields.push(k);
+      // 注册表键 (xsf_* / _*) 不走 extraFields: 扩展键由文献档字段组渲染,
+      // 内部键 (_profile/_prov_*) 不渲染, 由 collectData 原样保留 (P2)
+      if (!_data_has(presetFields, k) && !_isRegistryKey(k)) _state.extraFields.push(k);
     }
 
     _render();
@@ -91,6 +109,17 @@ var bibEditor = (function() {
     }
     html += '</select></div>';
 
+    // 文献档选择 (2026-12-20 Phase 1): 决定显示哪组扩展字段
+    var mf = _mf();
+    if (mf && mf.profiles) {
+      html += '<div class="bib-row bib-type-row"><label>文献档</label>';
+      html += '<select id="' + el.id + '_profileSel" onchange="bibEditor.onProfileChange()">';
+      for (var p in mf.profiles) {
+        html += '<option value="' + _escape(p) + '"' + (p === _state.profile ? ' selected' : '') + '>' + _escape(mf.profiles[p]) + '</option>';
+      }
+      html += '</select></div>';
+    }
+
     // 字段区
     html += '<div id="' + el.id + '_fields"></div>';
 
@@ -112,16 +141,45 @@ var bibEditor = (function() {
     var container = document.getElementById(_state.panelEl.id + '_fields');
     if (!container) return;
     var presetFields = (window.BIB_TYPE_FIELDS && window.BIB_TYPE_FIELDS[_state.type]) || [];
-    var all = presetFields.concat(_state.extraFields);
+    var mf = _mf();
+    var profileFields = (mf && mf.fields_by_profile && mf.fields_by_profile[_state.profile]) || [];
+    // 三类合并去重 (保序): 类型预设 + 文献档扩展字段 + 未知自定义键
+    var all = [];
+    var seen = {};
+    function _push(f) { if (f && !seen[f]) { seen[f] = true; all.push(f); } }
+    for (var i0 = 0; i0 < presetFields.length; i0++) _push(presetFields[i0]);
+    for (var i1 = 0; i1 < profileFields.length; i1++) _push(profileFields[i1]);
+    for (var i2 = 0; i2 < _state.extraFields.length; i2++) _push(_state.extraFields[i2]);
     var html = '';
     for (var i = 0; i < all.length; i++) {
       var f = all[i];
-      var isPreset = _data_has(presetFields, f);
+      var isPreset = _data_has(presetFields, f) || _data_has(profileFields, f);
       var isAdded = (f === 'added');  // 入库日期: 系统事实, 可改不可删
+      var cur = _state.data[f];
+      if (cur === undefined || cur === null) cur = '';
+      cur = String(cur);
+      var enumVals = (mf && mf.enums && mf.enums[f]) || null;
       html += '<div class="bib-row"><label>' + _escape(_label(f)) + '</label>';
-      html += '<input type="text" data-bibkey="' + _escape(f) + '" value="'
-        + _escape(_state.data[f] || '') + '" placeholder="'
-        + _escape(isAdded ? '入库日期 YYYY-MM-DD（保存时自动补）' : _label(f)) + '">';
+      if (enumVals) {
+        html += '<select data-bibkey="' + _escape(f) + '">';
+        html += '<option value="">—</option>';
+        var found = false;
+        for (var j = 0; j < enumVals.length; j++) {
+          var opt = enumVals[j];
+          var isSel = (cur === opt);
+          if (isSel) found = true;
+          html += '<option value="' + _escape(opt) + '"' + (isSel ? ' selected' : '') + '>' + _escape(opt) + '</option>';
+        }
+        // P1 (G1): 存量非标准值保留 — 追加当前值选项, 防止保存时被清空
+        if (cur && !found) {
+          html += '<option value="' + _escape(cur) + '" selected>' + _escape(cur) + '（非标准值）</option>';
+        }
+        html += '</select>';
+      } else {
+        html += '<input type="text" data-bibkey="' + _escape(f) + '" value="'
+          + _escape(cur) + '" placeholder="'
+          + _escape(isAdded ? '入库日期 YYYY-MM-DD（保存时自动补）' : _label(f)) + '">';
+      }
       if (!isPreset && !isAdded) {
         html += '<span class="bib-field-del" onclick="bibEditor.removeField(\'' + _escape(f) + '\')">&times;</span>';
       }
@@ -133,6 +191,18 @@ var bibEditor = (function() {
   function onTypeChange() {
     var sel = document.getElementById(_state.panelEl.id + '_typeSel');
     _state.type = sel.value;
+    _renderFields();
+  }
+
+  function onProfileChange() {
+    var sel = document.getElementById(_state.panelEl.id + '_profileSel');
+    if (!sel) return;
+    _state.profile = sel.value || 'modern';
+    if (_state.profile !== 'modern') {
+      _state.data._profile = _state.profile;
+    } else {
+      delete _state.data._profile;
+    }
     _renderFields();
   }
 
@@ -155,13 +225,21 @@ var bibEditor = (function() {
   }
 
   function collectData() {
-    var data = {};
-    var inputs = _state.panelEl.querySelectorAll('input[data-bibkey]');
-    inputs.forEach(function(inp) {
-      var key = inp.dataset.bibkey;
-      var val = (inp.value || '').trim();
-      if (val) data[key] = val;
+    // 先继承旧键 (2026-12-20 Phase 1): 未渲染的内部键 (_prov_*)、当前档隐藏的
+    // 扩展键、切类型后隐藏的标准键不丢; 再用已渲染输入 (input/select) 覆盖
+    var data = Object.assign({}, _state.data);
+    var els = _state.panelEl.querySelectorAll('[data-bibkey]');
+    els.forEach(function(el) {
+      var key = el.dataset.bibkey;
+      var val = (el.value || '').trim();
+      if (val) data[key] = val; else delete data[key];
     });
+    // P4 (G4): 默认档 modern 不写 _profile 冗余键
+    if (_state.profile && _state.profile !== 'modern') {
+      data._profile = _state.profile;
+    } else {
+      delete data._profile;
+    }
     return data;
   }
 
@@ -259,11 +337,14 @@ var bibEditor = (function() {
       return;
     }
     _state.type = result.bib_type;
-    _state.data = result.bib_data;
+    // 导入覆盖字段, 但保留当前文献档 (2026-12-20 Phase 1; P2: 注册表键不进 extraFields)
+    var keepProfile = (_state.profile && _state.profile !== 'modern') ? _state.profile : '';
+    _state.data = Object.assign({}, result.bib_data);
+    if (keepProfile) _state.data._profile = keepProfile;
     _state.extraFields = [];
     var preset = (window.BIB_TYPE_FIELDS && window.BIB_TYPE_FIELDS[result.bib_type]) || [];
-    for (var k in result.bib_data) {
-      if (!_data_has(preset, k)) _state.extraFields.push(k);
+    for (var k in _state.data) {
+      if (!_data_has(preset, k) && !_isRegistryKey(k)) _state.extraFields.push(k);
     }
     _render();
     var freshCk = document.getElementById(_state.panelEl.id + '_ck');
@@ -444,6 +525,7 @@ var bibEditor = (function() {
     mount: mount,
     getData: getData,
     onTypeChange: onTypeChange,
+    onProfileChange: onProfileChange,
     addField: addField,
     removeField: removeField,
     save: save,
