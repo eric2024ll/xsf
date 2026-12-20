@@ -318,6 +318,26 @@ def parse_bib_data(raw: str) -> dict | None:
     return None
 
 
+def normalize_bib_data(d: dict) -> dict:
+    """把外部格式的嵌套 extra 子对象展开到顶层 (2026-12-20 考据书架修复).
+
+    部分外部导入脚本把书目字段 (year/publisher/...) 写成 bib_data.extra 对象,
+    顶层缺 year → docs/query --year 筛不到. 归一规则:
+      - d["extra"] 为 dict 时: 其键逐个并入顶层 (顶层已有非空值不覆盖); 删 extra
+      - 其余键 (含未知顶层键) 原样保留
+    幂等; 非 dict 输入原样返回.
+    """
+    if not isinstance(d, dict):
+        return d
+    ex = d.get("extra")
+    if isinstance(ex, dict):
+        for k, v in ex.items():
+            if v and not d.get(k):
+                d[k] = v
+        d.pop("extra", None)
+    return d
+
+
 def to_bibtex(cite_key: str, bib_type: str, bib_data: dict,
               extended: bool = False) -> str:
     """将单条文献转为 BibTeX 格式字符串。

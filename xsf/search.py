@@ -480,9 +480,13 @@ def _search_filters(source_type: str, doc_id: int, label: str = None,
                             f'AND (l.block_label IS NULL '
                             f'OR l.block_label NOT IN ({ph})))')
         params.extend(labels)
-    # 年份: bib_data.$.date 前 4 位; 未填日期的文献不命中 (显式选用, 不做默认)
+    # 年份: bib_data.$.date 前 4 位, 缺 date 回退 $.year (与 docs/query 口径一致);
+    # 未填年份的文献不命中 (显式选用, 不做默认)
     if year_from is not None or year_to is not None:
-        yexpr = "CAST(substr(json_extract(d.bib_data,'$.date'),1,4) AS INTEGER)"
+        yexpr = ("CAST(substr(COALESCE("
+                 "NULLIF(json_extract(d.bib_data,'$.date'),''), "
+                 "NULLIF(json_extract(d.bib_data,'$.year'),''), "
+                 "json_extract(d.bib_data,'$.extra.year')),1,4) AS INTEGER)")
         if year_from is not None:
             extra_where += f' AND {yexpr} >= ?'
             params.append(int(year_from))

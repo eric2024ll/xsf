@@ -41,7 +41,7 @@ from .search import (search, search_grouped, search_verify, count_hits, get_bloc
 from .bib_utils import (
     generate_cite_key, sync_doc_fields, parse_bib_data, to_bibtex,
     parse_bib_entries, match_docs_to_entries, normalize_bib_type,
-    ensure_added,
+    normalize_bib_data, ensure_added,
     BIB_TYPE_FIELDS, BIB_TYPE_LABELS, BIB_FIELD_LABELS,
 )
 from . import metafields
@@ -1670,6 +1670,8 @@ async def api_update_doc(collection: str, doc_id: int,
                 cur_bib_data = parse_bib_data(cur_bib_data_str) or {}
 
                 _orig_bib_data = parse_bib_data(row["bib_data"]) or {}
+                # 外部嵌套 extra 归一 (2026-12-20): year/publisher 等提回顶层
+                cur_bib_data = normalize_bib_data(cur_bib_data)
                 # 扩展字段/内部键校验 (2026-12-20 元数据改造 Phase 1):
                 # existing 传原值 → 存量非标准 enum 值可原样保存 (G1)
                 _errs = metafields.validate_bib_data(
@@ -1999,9 +2001,12 @@ async def api_docs_query(
                     conditions.append("d.title LIKE ?")
                     params.append(f"%{title}%")
                 if year:
+                    # 空串 date 不遮蔽 year; 外部 extra.year 兜底 (2026-12-20)
                     conditions.append(
-                        "substr(COALESCE(json_extract(d.bib_data, '$.date'), "
-                        "json_extract(d.bib_data, '$.year')), 1, 4) = ?"
+                        "substr(COALESCE("
+                        "NULLIF(json_extract(d.bib_data, '$.date'), ''), "
+                        "NULLIF(json_extract(d.bib_data, '$.year'), ''), "
+                        "json_extract(d.bib_data, '$.extra.year')), 1, 4) = ?"
                     )
                     params.append(year)
 
@@ -2308,6 +2313,8 @@ async def api_batch_patch(collection: str, request: Request):
                 bib_data = u.get("bib_data", {})
                 if not doc_id or not bib_data:
                     continue
+                # 外部嵌套 extra 归一 (2026-12-20)
+                bib_data = normalize_bib_data(dict(bib_data) if isinstance(bib_data, dict) else bib_data)
                 # 扩展字段/内部键校验 (2026-12-20 元数据改造 Phase 1):
                 # 坏条目进 errors 不写入, 其余照常 apply (G5 前端配套提示)
                 _erow = conn.execute(
