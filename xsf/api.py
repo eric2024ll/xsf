@@ -7329,18 +7329,36 @@ async def doc_hits(collection: str, doc_id: int, keyword: str, limit: int = 300)
                 if not match_expr and not like_terms:
                     return {"keyword": keyword, "hits": [], "total": 0,
                             "truncated": False}
-                fts_where, fts_params = _fts_where(match_expr, like_terms)
-                rows = conn.execute(
-                    f"""SELECT f.page_num, f.block_num, MIN(l.id) as line_id, l.text as text
-                       FROM blocks_fts f
-                       JOIN lines l ON l.doc_id = f.doc_id
-                                   AND l.page_num = f.page_num
-                                   AND l.block_num = f.block_num
-                       WHERE f.doc_id = ? AND {fts_where}
-                       GROUP BY f.page_num, f.block_num
-                       ORDER BY f.page_num, f.block_num""",
-                    [doc_id] + fts_params,
-                ).fetchall()
+                if match_expr:
+                    # 有 FTS 词: 走 trigram 索引 (MATCH 驱动, 快)
+                    fts_where, fts_params = _fts_where(match_expr, like_terms)
+                    rows = conn.execute(
+                        f"""SELECT f.page_num, f.block_num, MIN(l.id) as line_id, l.text as text
+                           FROM blocks_fts f
+                           JOIN lines l ON l.doc_id = f.doc_id
+                                       AND l.page_num = f.page_num
+                                       AND l.block_num = f.block_num
+                           WHERE f.doc_id = ? AND {fts_where}
+                           GROUP BY f.page_num, f.block_num
+                           ORDER BY f.page_num, f.block_num""",
+                        [doc_id] + fts_params,
+                    ).fetchall()
+                else:
+                    # 纯短词 LIKE (1-2 字中文): blocks_fts.doc_id 是 UNINDEXED,
+                    # 在那里 LIKE 会整表扫描 → 改查 lines (走 idx_lines_doc_block,
+                    # 只扫本篇); raw 列用 lines.text 等价顶替 (原 raw 即其去 HTML 版)
+                    like_where, like_params = _fts_where('', like_terms, alias='l')
+                    rows = conn.execute(
+                        f"""SELECT l.page_num, l.block_num,
+                                   MIN(l.id) as line_id, l.text as text
+                           FROM (SELECT id, page_num, block_num, text, trans,
+                                        text AS raw, translit
+                                 FROM lines WHERE doc_id = ?) l
+                           WHERE {like_where}
+                           GROUP BY l.page_num, l.block_num
+                           ORDER BY l.page_num, l.block_num""",
+                        [doc_id] + like_params,
+                    ).fetchall()
             finally:
                 conn.close()
 
